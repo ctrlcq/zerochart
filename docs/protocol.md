@@ -55,7 +55,7 @@ TCP for C clients and WebSocket (binary messages) for the browser. Same bytes on
 | 1 | `version` | uint8 | 1 |
 | 2-3 | `symbol` | uint16 | id for this stream, given by the `SYMBOL` frame |
 | 4-7 | `count` | uint32 | events, or payload bytes for `SYMBOL` and `ERROR` |
-| 8-15 | `seq` | uint64 | per symbol, goes up by 1 every frame. A gap means resubscribe |
+| 8-15 | `seq` | uint64 | per symbol, goes up by 1 every `EVENTS` frame. A gap means resubscribe |
 | 16-23 | `ts_recv` | int64 | when the relay read the exchange's message |
 | 24-31 | `ts_send` | int64 | when the relay wrote this frame |
 
@@ -76,6 +76,10 @@ TCP for C clients and WebSocket (binary messages) for the browser. Same bytes on
 
 **After a `sub`** you get the `SYMBOL` frame, then an `R` and the full book with `SNAPSHOT` set, then live events. So a client never needs anything from before it subscribed.
 
+The snapshot (and every `SYMBOL` and `HEARTBEAT`) has the current `seq`, so the first live frame after it is that + 1. That way every client gets the exact same live frames, and the relay only builds each one once.
+
+The relay listens on port 2617 (z is the 26th letter, q the 17th).
+
 **Measuring latency:** `ts_recv - ts` is the exchange plus the network, `ts_send - ts_recv` is the relay itself, and the client's clock when it reads the frame minus `ts_send` is the trip to the client. That last one only means something on the same machine, or with synced clocks.
 
 ## Files (`.zq`)
@@ -92,7 +96,7 @@ What the relay records, one file per symbol per UTC day. It loads with one read 
 
 Then `json_len` bytes of `SymbolInfo` JSON, padded with zeros to a multiple of 32, then `count` events.
 
-Every file starts with an `R` and a full snapshot, so a day never needs the day before it.
+Every file starts with an `R` and a full snapshot, so a day never needs the day before it. Events are in the order the relay got them, so `ts` is mostly ascending, not strictly (see Binance below).
 
 So if a file has `count` 0 but events after the header, it got cut off mid-write (the relay crashed or something), and its events still read fine up to the last whole one.
 
@@ -104,6 +108,7 @@ So if a file has `count` 0 but events after the header, it got cut off mid-write
 - If a diff's first update id doesn't follow the last one, a message got lost. Resync (another `R` and snapshot).
 - Trades are `T`, with side `A` when the buyer was the maker (so a seller hit the bid), and `B` otherwise.
 - `ts` is the exchange's event time. Binance gives it in ms, so it's times 1,000,000.
+- Depth and trades come in on two separate streams, so `ts` is only mostly ascending (a trade can be a few ms older than the depth update before it). Which is annoying, but better than faking the exchange's times.
 
 ## What changes where
 
