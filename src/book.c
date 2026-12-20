@@ -1,5 +1,6 @@
 #include "book.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -60,6 +61,26 @@ int book_set(struct book *b, int side, double price, double size, uint64_t *id) 
     l->size = size;
     *id = l->id;
     return size == 0 ? ZQ_C : was == 0 ? ZQ_A : ZQ_M;
+}
+
+size_t book_events(const struct book *b, int64_t ts, struct zq_event **buf, size_t *len, size_t *cap) {
+    size_t need = *len + 1 + b->side[0].used + b->side[1].used;
+    if (need > *cap) {
+        struct zq_event *n = realloc(*buf, need * sizeof *n);
+        if (!n) return 0;
+        *buf = n;
+        *cap = need;
+    }
+    size_t start = *len;
+    struct zq_event *e = *buf;
+    e[(*len)++] = zq_ev(ts, ZQ_R, ZQ_NONE, NAN, 0, 0, ZQ_SNAPSHOT | ZQ_MORE);
+    for (int s = 0; s < 2; s++)
+        for (size_t i = 0; i < b->side[s].cap; i++) {
+            const struct level *l = &b->side[s].t[i];
+            if (l->id && l->size > 0) e[(*len)++] = zq_ev(ts, ZQ_A, s, l->price, l->size, l->id, ZQ_SNAPSHOT | ZQ_MORE);
+        }
+    e[*len - 1].bits &= ~ZQ_MORE;
+    return *len - start;
 }
 
 const struct level *book_find(const struct book *b, int side, double price) {

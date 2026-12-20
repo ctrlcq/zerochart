@@ -2,7 +2,6 @@
 #include "binance.h"
 
 #include <ctype.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -151,16 +150,7 @@ static int load_snapshot(struct binance *b, uint64_t first_U) {
 }
 
 size_t binance_snapshot_events(struct binance *b, int64_t ts) {
-    size_t start = b->nev;
-    push(b, zq_ev(ts, ZQ_R, ZQ_NONE, NAN, 0, 0, ZQ_SNAPSHOT | ZQ_MORE));
-    for (int s = 0; s < 2; s++) {
-        const struct side_map *m = &b->book.side[s];
-        for (size_t i = 0; i < m->cap; i++)
-            if (m->t[i].id && m->t[i].size > 0)
-                push(b, zq_ev(ts, ZQ_A, s, m->t[i].price, m->t[i].size, m->t[i].id, ZQ_SNAPSHOT | ZQ_MORE));
-    }
-    b->ev[b->nev - 1].bits &= ~ZQ_MORE;
-    return b->nev - start;
+    return book_events(&b->book, ts, &b->ev, &b->nev, &b->ev_cap);
 }
 
 struct apply_ctx { struct binance *b; int64_t ts; };

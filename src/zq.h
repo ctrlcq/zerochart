@@ -36,6 +36,25 @@ static inline uint64_t zq_id(const struct zq_event *e) {
     return id;
 }
 
+/* The wire: every frame is this header, then its payload. */
+enum { ZQ_EVENTS = 1, ZQ_SYMBOL, ZQ_HEARTBEAT, ZQ_ERROR };
+#define ZQ_VERSION 1
+#define ZQ_PORT "2617"          /* z is the 26th letter, q the 17th */
+
+struct zq_frame {
+    uint8_t type, version;
+    uint16_t symbol;
+    uint32_t count;             /* events, or payload bytes for SYMBOL and ERROR */
+    uint64_t seq;
+    int64_t ts_recv, ts_send;
+};
+static_assert(sizeof(struct zq_frame) == 32, "");
+
+static inline size_t zq_payload(const struct zq_frame *f) {
+    return f->type == ZQ_EVENTS ? (size_t)f->count * sizeof(struct zq_event)
+         : f->type == ZQ_HEARTBEAT ? 0 : f->count;
+}
+
 struct zq_file {
     FILE *f;
     uint64_t count;

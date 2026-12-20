@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "net.h"
 
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -74,14 +75,18 @@ void conn_close(struct conn *c) {
 static int send_all(struct conn *c, const void *p, size_t n) {
     while (n) {
         int w = SSL_write(c->ssl, p, (int)n);
-        if (w <= 0) return -1;
+        if (w <= 0) {
+            int e = SSL_get_error(c->ssl, w);       /* only tiny pongs on a non-blocking socket: just retry */
+            if (e == SSL_ERROR_WANT_WRITE || e == SSL_ERROR_WANT_READ) continue;
+            return -1;
+        }
         p = (const char *)p + w;
         n -= w;
     }
     return 0;
 }
 
-/* Until at least `need` unused bytes are buffered. */
+/* Until at least `need` unused bytes are buffered. 1: not there yet (non-blocking), -1: gone. */
 static int fill(struct conn *c, size_t need) {
     if (c->len - c->off >= need) return 0;
     if (c->off) {
@@ -99,7 +104,10 @@ static int fill(struct conn *c, size_t need) {
     }
     while (c->len < need) {
         int r = SSL_read(c->ssl, c->buf + c->len, (int)(c->cap - c->len));
-        if (r <= 0) return -1;
+        if (r <= 0) {
+            int e = SSL_get_error(c->ssl, r);
+            return e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE ? 1 : -1;
+        }
         c->len += r;
     }
     return 0;
@@ -218,26 +226,31 @@ static int ws_send(struct conn *c, int opcode, const void *data, size_t n) {
     return send_all(c, f, 6 + n);
 }
 
+void conn_nonblock(struct conn *c) { fcntl(c->fd, F_SETFL, fcntl(c->fd, F_GETFL) | O_NONBLOCK); }
+
+/* A frame is only taken out of the buffer once all of it is there, so "not yet" (1)
+ * can happen anywhere in here and the next call just starts the frame over. */
 int ws_read(struct conn *c, const char **msg, size_t *len) {
     for (;;) {
-        if (fill(c, 2)) return -1;
+        int r;
+        if ((r = fill(c, 2))) return r;
         uint8_t *h = (uint8_t *)c->buf + c->off;
         int fin = h[0] >> 7, op = h[0] & 15, masked = h[1] >> 7;
         size_t n = h[1] & 127, hl = 2;
         if (n == 126) {
-            if (fill(c, 4)) return -1;
+            if ((r = fill(c, 4))) return r;
             h = (uint8_t *)c->buf + c->off;
             n = (size_t)h[2] << 8 | h[3];
             hl = 4;
         } else if (n == 127) {
-            if (fill(c, 10)) return -1;
+            if ((r = fill(c, 10))) return r;
             h = (uint8_t *)c->buf + c->off;
             n = 0;
             for (int i = 2; i < 10; i++) n = n << 8 | h[i];
             hl = 10;
         }
         if (masked || n > 1u << 28) return -1;              /* servers don't mask */
-        if (fill(c, hl + n)) return -1;
+        if ((r = fill(c, hl + n))) return r;
         char *p = c->buf + c->off + hl;
         c->off += hl + n;
 

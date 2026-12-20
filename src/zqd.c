@@ -5,14 +5,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "binance.h"
+#include "serve.h"
 
-#define VERSION "0.0.1"
+#define VERSION "0.0.2"
 #define DAY_NS 86400000000000LL
+#define SEC 1000000000LL
 
 static volatile sig_atomic_t stop;
 static void on_signal(int s) {
@@ -37,7 +40,7 @@ static int make_dir(const char *dir) {
 static int64_t now(clockid_t clock) {
     struct timespec t;
     clock_gettime(clock, &t);
-    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+    return (int64_t)t.tv_sec * SEC + t.tv_nsec;
 }
 
 /* 10 ns buckets up to 1 ms */
@@ -149,7 +152,7 @@ static void check_book(const struct binance *b, const struct rest_book *rb) {
             if (!l->id || l->size == 0 || (s == ZQ_BID ? l->price < edge : l->price > edge)) continue;
             if (!was_touched(b, s, l->price)) ours++;
         }
-        if (ours > matched + 0) extra += ours - matched;
+        if (ours > matched) extra += ours - matched;
     }
 
     double bid = -INFINITY, ask = INFINITY;
@@ -167,37 +170,155 @@ static void check_book(const struct binance *b, const struct rest_book *rb) {
             !wrong && !extra && bid < ask ? "  ok" : "  MISMATCH");
 }
 
+/* ---- the relay */
+
+static struct {
+    struct binance b;
+    struct server srv;
+    int epfd, connected, backoff, check_every, checking;
+    int64_t reconnect_at, last_check, last_flush, last_report, blocked_until;
+    struct rest_book rb;
+    char symbol[32], name[48];
+    struct zq_event *snap;
+    size_t snap_len, snap_cap;
+    uint64_t msgs, events;
+    struct hist depth_h, trade_h, net_h, relay_h;
+} z;
+static int feed_tag;            /* epoll's pointer for the Binance socket */
+
+static size_t snapshot(void *ctx, const struct zq_event **ev) {
+    if (!z.connected || z.b.state != LIVE) return 0;
+    z.snap_len = 0;
+    size_t n = book_events(&z.b.book, z.b.last_ts, &z.snap, &z.snap_len, &z.snap_cap);
+    *ev = z.snap;
+    return n;
+}
+
+static void feed_connect(int64_t t) {
+    if (binance_open(&z.b, z.symbol)) {
+        fprintf(stderr, "zqd: can't connect, trying again in %d s\n", z.backoff);
+        z.reconnect_at = t + z.backoff * SEC;
+        if (z.backoff < 60) z.backoff *= 2;
+        return;
+    }
+    conn_nonblock(&z.b.ws);
+    struct epoll_event e = { .events = EPOLLIN, .data.ptr = &feed_tag };
+    epoll_ctl(z.epfd, EPOLL_CTL_ADD, z.b.ws.fd, &e);
+    z.connected = 1;
+    fprintf(stderr, "zqd: connected, streaming %s\n", z.symbol);
+}
+
+static void feed_lost(void) {
+    binance_close(&z.b);            /* closing the socket also takes it out of epoll */
+    z.connected = 0;
+    z.reconnect_at = now(CLOCK_MONOTONIC);
+    if (!stop) fprintf(stderr, "zqd: disconnected, reconnecting\n");
+}
+
+static void on_message(const char *m, size_t n) {
+    int64_t t0 = now(CLOCK_MONOTONIC), recv = now(CLOCK_REALTIME);
+    int was_live = z.b.state == LIVE;           /* otherwise it waited on the REST snapshot */
+    if (binance_handle(&z.b, m, n)) { feed_lost(); return; }
+    int64_t t1 = now(CLOCK_MONOTONIC);
+    serve_events(&z.srv, z.b.ev, z.b.nev, recv);    /* clients first, the disk can wait */
+    int64_t t2 = now(CLOCK_MONOTONIC);
+
+    z.backoff = 1;
+    z.msgs++;
+    z.events += z.b.nev;
+    int timed = was_live && z.b.state == LIVE;
+    if (z.b.kind == MSG_DEPTH && timed) hist_add(&z.depth_h, t1 - t0);
+    if (z.b.kind == MSG_TRADE) hist_add(&z.trade_h, t1 - t0);
+    if (timed && z.b.nev && serve_subscribers(&z.srv)) hist_add(&z.relay_h, t2 - t0);
+    if (!was_live) z.blocked_until = recv;
+    /* in 0.1 ms. Skips what queued up while we were busy downloading a book */
+    if (z.b.kind == MSG_TRADE && z.b.exch_ts > z.blocked_until) hist_add(&z.net_h, (recv - z.b.exch_ts) / 10000);
+
+    if (rec_write(&z.b)) { stop = 1; return; }
+    if (t2 - z.last_flush >= SEC) {          /* a crash loses a second at most */
+        fflush(rec.f.f);
+        z.last_flush = t2;
+    }
+
+    if (z.checking && z.b.kind == MSG_DEPTH && z.b.state == LIVE) {
+        if (z.b.final_u > z.rb.last_id) {
+            if (z.b.first_u <= z.rb.last_id + 1) check_book(&z.b, &z.rb);
+            else fprintf(stderr, "zqd: check skipped, the book was already past the snapshot\n");
+            rest_book_free(&z.rb);
+            z.checking = 0;
+        }
+    } else if (z.check_every && z.b.state == LIVE && t2 - z.last_check > z.check_every * SEC) {
+        z.last_check = t2;
+        z.checking = !binance_rest_book(z.symbol, &z.rb);
+        z.blocked_until = now(CLOCK_REALTIME);
+    }
+}
+
+/* Everything Binance has sent, until there's nothing complete left. */
+static void on_feed(void) {
+    while (z.connected && !stop) {
+        const char *m;
+        size_t n;
+        int r = ws_read(&z.b.ws, &m, &n);
+        if (r == 1) return;
+        if (r < 0) { feed_lost(); return; }
+        on_message(m, n);
+    }
+}
+
+static void report(int64_t t) {
+    if (t - z.last_report < 10 * SEC) return;
+    z.last_report = t;
+    char a[16], b[16], c[16], d[16], e[16];
+    fprintf(stderr, "zqd: %llu msgs, %llu events | depth %s p50, %s p99 | trade %s p50 | exchange to us ~%.1f ms | "
+                    "resyncs %llu\n",
+            (unsigned long long)z.msgs, (unsigned long long)z.events, fmt_ns(hist_pct(&z.depth_h, .5), a),
+            fmt_ns(hist_pct(&z.depth_h, .99), b), fmt_ns(hist_pct(&z.trade_h, .5), c), hist_pct(&z.net_h, .5) / 100,
+            (unsigned long long)z.b.resyncs);
+    if (z.srv.n || z.relay_h.total)
+        fprintf(stderr, "zqd: %zu clients, %zu subscribed | message in to sent to all: %s p50, %s p99 | dropped %llu slow\n",
+                z.srv.n, serve_subscribers(&z.srv), fmt_ns(hist_pct(&z.relay_h, .5), d),
+                fmt_ns(hist_pct(&z.relay_h, .99), e), (unsigned long long)z.srv.too_slow);
+}
+
 static void usage(FILE *f) {
     fprintf(f,
-            "usage: zqd [-o dir] [-c seconds] [-t seconds] [symbol]\n"
+            "usage: zqd [-o dir] [-l addr] [-p port] [-s] [-c seconds] [-t seconds] [symbol]\n"
             "  -o dir      where to record .zq files (default: .)\n"
+            "  -l addr     address to serve on (default: 127.0.0.1, this machine only)\n"
+            "  -p port     port to serve on (default: " ZQ_PORT ")\n"
+            "  -s          spin instead of sleeping between messages: lower latency, one core at 100%%\n"
             "  -c seconds  check the book against Binance's every so often\n"
             "  -t seconds  stop after this long\n"
             "  symbol      a Binance spot symbol (default: BTCUSDT)\n");
 }
 
 int main(int argc, char **argv) {
-    int check_every = 0, run_for = 0, opt;
+    int run_for = 0, spin = 0, opt;
+    const char *addr = "127.0.0.1", *port = ZQ_PORT;
     rec.dir = ".";
-    while ((opt = getopt(argc, argv, "o:c:t:hv")) != -1) {
+    while ((opt = getopt(argc, argv, "o:l:p:sc:t:hv")) != -1) {
         switch (opt) {
         case 'o': rec.dir = optarg; break;
-        case 'c': check_every = atoi(optarg); break;
+        case 'l': addr = optarg; break;
+        case 'p': port = optarg; break;
+        case 's': spin = 1; break;
+        case 'c': z.check_every = atoi(optarg); break;
         case 't': run_for = atoi(optarg); break;
         case 'v': puts("zqd " VERSION); return 0;
         case 'h': usage(stdout); return 0;
         default: usage(stderr); return 2;
         }
     }
-    struct binance b;
-    char symbol[32] = "BTCUSDT";
+    strcpy(z.symbol, "BTCUSDT");
     if (optind < argc) {
         size_t i;
-        for (i = 0; argv[optind][i] && i < sizeof symbol - 1; i++)
-            symbol[i] = (char)(argv[optind][i] >= 'a' && argv[optind][i] <= 'z' ? argv[optind][i] - 32 : argv[optind][i]);
-        symbol[i] = 0;
+        for (i = 0; argv[optind][i] && i < sizeof z.symbol - 1; i++)
+            z.symbol[i] = (char)(argv[optind][i] >= 'a' && argv[optind][i] <= 'z' ? argv[optind][i] - 32 : argv[optind][i]);
+        z.symbol[i] = 0;
     }
-    rec.symbol = symbol;
+    snprintf(z.name, sizeof z.name, "binance:%s", z.symbol);
+    rec.symbol = z.symbol;
 
     if (make_dir(rec.dir)) {
         fprintf(stderr, "zqd: can't make %s: %s\n", rec.dir, strerror(errno));
@@ -213,77 +334,42 @@ int main(int argc, char **argv) {
     }
 
     static char json[1024];
-    if (binance_symbol_json(symbol, json, sizeof json)) {
-        fprintf(stderr, "zqd: couldn't get %s from Binance\n", symbol);
+    if (binance_symbol_json(z.symbol, json, sizeof json)) {
+        fprintf(stderr, "zqd: couldn't get %s from Binance\n", z.symbol);
         return 1;
     }
     rec.json = json;
 
-    static struct hist depth_h, trade_h, net_h;
-    uint64_t msgs = 0, events = 0;
-    int64_t last_report = now(CLOCK_MONOTONIC), last_check = last_report, last_flush = last_report;
-    struct rest_book rb = { 0 };
-    int checking = 0, backoff = 1;
-    int64_t blocked_until = 0;
-
-    while (!stop) {
-        if (binance_open(&b, symbol)) {
-            fprintf(stderr, "zqd: can't connect, trying again in %d s\n", backoff);
-            sleep(backoff);
-            if (backoff < 60) backoff *= 2;
-            continue;
-        }
-        fprintf(stderr, "zqd: connected, streaming %s\n", symbol);
-        while (!stop) {
-            const char *m;
-            size_t n;
-            if (ws_read(&b.ws, &m, &n)) break;
-            int64_t t0 = now(CLOCK_MONOTONIC), recv = now(CLOCK_REALTIME);
-            int was_live = b.state == LIVE;      /* otherwise it waited on the REST snapshot */
-            if (binance_handle(&b, m, n)) break;
-            int64_t t1 = now(CLOCK_MONOTONIC);
-            backoff = 1;
-            msgs++;
-            events += b.nev;
-            if (b.kind == MSG_DEPTH && was_live && b.state == LIVE) hist_add(&depth_h, t1 - t0);
-            if (b.kind == MSG_TRADE) hist_add(&trade_h, t1 - t0);
-            if (!was_live) blocked_until = recv;
-            /* in 0.1 ms. Skips what queued up while we were busy downloading a book */
-            if (b.kind == MSG_TRADE && b.exch_ts > blocked_until) hist_add(&net_h, (recv - b.exch_ts) / 10000);
-            if (rec_write(&b)) { stop = 1; break; }
-            if (t1 - last_flush >= 1000000000) {      /* a crash loses a second at most */
-                fflush(rec.f.f);
-                last_flush = t1;
-            }
-
-            if (checking && b.kind == MSG_DEPTH && b.state == LIVE) {
-                if (b.final_u > rb.last_id) {
-                    if (b.first_u <= rb.last_id + 1) check_book(&b, &rb);
-                    else fprintf(stderr, "zqd: check skipped, the book was already past the snapshot\n");
-                    rest_book_free(&rb);
-                    checking = 0;
-                }
-            } else if (check_every && b.state == LIVE && t1 - last_check > check_every * 1000000000LL) {
-                last_check = t1;
-                checking = !binance_rest_book(symbol, &rb);
-                blocked_until = now(CLOCK_REALTIME);
-            }
-
-            if (t1 - last_report >= 10000000000LL) {
-                char a[16], c[16], d[16], e[16];
-                fprintf(stderr, "zqd: %llu msgs, %llu events | depth msg %s p50, %s p99, %s max | trade %s p50 | "
-                                "exchange to us ~%.1f ms | resyncs %llu\n",
-                        (unsigned long long)msgs, (unsigned long long)events,
-                        fmt_ns(hist_pct(&depth_h, .5), a), fmt_ns(hist_pct(&depth_h, .99), c),
-                        fmt_ns(depth_h.max, d), fmt_ns(hist_pct(&trade_h, .5), e),
-                        hist_pct(&net_h, .5) / 100, (unsigned long long)b.resyncs);
-                last_report = t1;
-            }
-        }
-        binance_close(&b);
-        if (!stop) fprintf(stderr, "zqd: disconnected, reconnecting\n");
+    z.epfd = epoll_create1(EPOLL_CLOEXEC);
+    z.srv.name = z.name;
+    z.srv.json = json;
+    z.srv.snapshot = snapshot;
+    if (serve_open(&z.srv, z.epfd, addr, port)) {
+        fprintf(stderr, "zqd: can't serve on %s port %s: %s\n", addr, port, strerror(errno));
+        return 1;
     }
-    rest_book_free(&rb);
+    fprintf(stderr, "zqd: serving %s on %s port %s\n", z.name, addr, port);
+
+    z.backoff = 1;
+    z.last_report = z.last_check = z.last_flush = now(CLOCK_MONOTONIC);
+    while (!stop) {
+        int64_t t = now(CLOCK_MONOTONIC);
+        if (!z.connected && t >= z.reconnect_at) feed_connect(t);
+        serve_tick(&z.srv, t);
+        report(t);
+
+        struct epoll_event evs[64];
+        int n = epoll_wait(z.epfd, evs, 64, spin ? 0 : 100);
+        for (int i = 0; i < n && !stop; i++) {
+            if (evs[i].data.ptr == &feed_tag) on_feed();
+            else serve_ready(&z.srv, evs[i].data.ptr, evs[i].events);
+        }
+        serve_reap(&z.srv);
+    }
+    if (z.connected) binance_close(&z.b);
+    serve_close(&z.srv);
+    rest_book_free(&z.rb);
     zq_close(&rec.f);
+    free(z.snap);
     return 0;
 }

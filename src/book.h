@@ -22,3 +22,7 @@ void book_free(struct book *b);
 /* The event this change is (ZQ_A, ZQ_M, ZQ_C), or -1 when nothing changed. */
 int book_set(struct book *b, int side, double price, double size, uint64_t *id);
 const struct level *book_find(const struct book *b, int side, double price);
+/* Appends the book as events to buf[*len..]: an R, then every level, all SNAPSHOT, and MORE
+ * on all but the last. Returns how many, 0 if out of memory. */
+struct zq_event;
+size_t book_events(const struct book *b, int64_t ts, struct zq_event **buf, size_t *len, size_t *cap);

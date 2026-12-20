@@ -20,6 +20,8 @@ void conn_close(struct conn *c);
 char *https_get(const char *host, const char *path, size_t *len);
 
 int ws_open(struct conn *c, const char *host, const char *port, const char *path);
+/* From here on ws_read returns 1 instead of waiting. */
+void conn_nonblock(struct conn *c);
 /* Next text or binary message, answering pings on the way. The pointer is valid until
- * the next call. 0 on success, -1 when the connection is gone. */
+ * the next call. 0: a message, 1: nothing complete yet (non-blocking), -1: the connection is gone. */
 int ws_read(struct conn *c, const char **msg, size_t *len);
