@@ -1,5 +1,7 @@
 /zqd
 /zqd-debug
+/zc
+/zc-debug
 /tests/zqtail
 /tests/unit
 /tests/zqcheck

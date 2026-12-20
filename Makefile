@@ -8,13 +8,21 @@ PREFIX  ?= /usr/local
 LIB = src/binance.c src/book.c src/net.c src/serve.c src/zq.c
 HDR = $(wildcard src/*.h)
 
-all: zqd tests/zqtail
+ZC  = src/zc.c src/heat.c src/term.c src/zq.c
+
+all: zqd zc tests/zqtail
 
 zqd: src/zqd.c $(LIB) $(HDR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(LDFLAGS) -o $@ src/zqd.c $(LIB) $(LIBS)
 
 zqd-debug: src/zqd.c $(LIB) $(HDR)
 	$(CC) $(CPPFLAGS) $(DEBUG) $(WARN) $(LDFLAGS) -o $@ src/zqd.c $(LIB) $(LIBS)
+
+zc: $(ZC) $(HDR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(LDFLAGS) -o $@ $(ZC) -lm
+
+zc-debug: $(ZC) $(HDR)
+	$(CC) $(CPPFLAGS) $(DEBUG) $(WARN) $(LDFLAGS) -o $@ $(ZC) -lm
 
 # A client: subscribes, checks everything it gets, measures the latency.
 tests/zqtail: tests/zqtail.c src/zq.c src/book.c $(HDR)
@@ -32,13 +40,14 @@ tests/bench: tests/bench.c $(LIB) $(HDR)
 test: tests/unit tests/zqcheck
 	./tests/unit
 
-install: zqd
+install: zqd zc
 	install -Dm755 zqd $(DESTDIR)$(PREFIX)/bin/zqd
+	install -Dm755 zc $(DESTDIR)$(PREFIX)/bin/zc
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/zqd
+	rm -f $(DESTDIR)$(PREFIX)/bin/zqd $(DESTDIR)$(PREFIX)/bin/zc
 
 clean:
-	rm -rf zqd zqd-debug tests/zqtail tests/unit tests/zqcheck tests/bench tests/out
+	rm -rf zqd zqd-debug zc zc-debug tests/zqtail tests/unit tests/zqcheck tests/bench tests/out
 
 .PHONY: all test install uninstall clean
