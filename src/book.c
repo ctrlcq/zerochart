@@ -16,8 +16,13 @@ static struct level *probe(const struct side_map *m, double price) {
         if (!m->t[i].id || m->t[i].price == price) return &m->t[i];
 }
 
+/* Growing copies every level (~0.7 ms at 16k levels), so start big enough that a day of
+ * BTC never has to. 6 MB per side, and the OS only hands over the pages that get used. */
+#define START_SLOTS (1 << 18)
+
 static int grow(struct side_map *m) {
-    struct side_map n = { calloc(m->cap ? m->cap * 2 : 4096, sizeof *n.t), m->cap ? m->cap * 2 : 4096, m->used };
+    size_t cap = m->cap ? m->cap * 2 : START_SLOTS;
+    struct side_map n = { calloc(cap, sizeof *n.t), cap, m->used };
     if (!n.t) return -1;
     for (size_t i = 0; i < m->cap; i++)
         if (m->t[i].id) *probe(&n, m->t[i].price) = m->t[i];

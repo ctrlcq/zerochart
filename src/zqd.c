@@ -15,7 +15,24 @@
 #define DAY_NS 86400000000000LL
 
 static volatile sig_atomic_t stop;
-static void on_signal(int s) { (void)s; stop = 1; }
+static void on_signal(int s) {
+    static const char msg[] = "\nzqd: stopping (again to quit right away)\n";
+    if (s != SIGALRM) write(2, msg, sizeof msg - 1);
+    stop = 1;
+}
+
+/* mkdir -p */
+static int make_dir(const char *dir) {
+    char p[4096];
+    if (snprintf(p, sizeof p, "%s", dir) >= (int)sizeof p) return -1;
+    for (char *s = p + 1;; s++) {
+        if (*s != '/' && *s) continue;
+        char c = *s;
+        *s = 0;
+        if (mkdir(p, 0755) && errno != EEXIST) return -1;
+        if (!(*s = c)) return 0;
+    }
+}
 
 static int64_t now(clockid_t clock) {
     struct timespec t;
@@ -182,7 +199,12 @@ int main(int argc, char **argv) {
     }
     rec.symbol = symbol;
 
-    struct sigaction sa = { .sa_handler = on_signal };     /* no SA_RESTART: a signal ends the blocking read */
+    if (make_dir(rec.dir)) {
+        fprintf(stderr, "zqd: can't make %s: %s\n", rec.dir, strerror(errno));
+        return 1;
+    }
+    /* No SA_RESTART, so a signal ends a blocking read. SA_RESETHAND, so a second one kills. */
+    struct sigaction sa = { .sa_handler = on_signal, .sa_flags = SA_RESETHAND };
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     if (run_for) {
@@ -202,6 +224,7 @@ int main(int argc, char **argv) {
     int64_t last_report = now(CLOCK_MONOTONIC), last_check = last_report, last_flush = last_report;
     struct rest_book rb = { 0 };
     int checking = 0, backoff = 1;
+    int64_t blocked_until = 0;
 
     while (!stop) {
         if (binance_open(&b, symbol)) {
@@ -224,7 +247,9 @@ int main(int argc, char **argv) {
             events += b.nev;
             if (b.kind == MSG_DEPTH && was_live && b.state == LIVE) hist_add(&depth_h, t1 - t0);
             if (b.kind == MSG_TRADE) hist_add(&trade_h, t1 - t0);
-            if (b.kind == MSG_TRADE) hist_add(&net_h, (recv - b.exch_ts) / 10000);   /* in 0.1 ms */
+            if (!was_live) blocked_until = recv;
+            /* in 0.1 ms. Skips what queued up while we were busy downloading a book */
+            if (b.kind == MSG_TRADE && b.exch_ts > blocked_until) hist_add(&net_h, (recv - b.exch_ts) / 10000);
             if (rec_write(&b)) { stop = 1; break; }
             if (t1 - last_flush >= 1000000000) {      /* a crash loses a second at most */
                 fflush(rec.f.f);
@@ -241,6 +266,7 @@ int main(int argc, char **argv) {
             } else if (check_every && b.state == LIVE && t1 - last_check > check_every * 1000000000LL) {
                 last_check = t1;
                 checking = !binance_rest_book(symbol, &rb);
+                blocked_until = now(CLOCK_REALTIME);
             }
 
             if (t1 - last_report >= 10000000000LL) {
