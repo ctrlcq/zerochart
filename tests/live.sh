@@ -3,6 +3,7 @@
 # usage: tests/live.sh [seconds] [zqd binary] [more zqd flags]
 set -u
 cd "$(dirname "$0")/.."
+make -s tests/zqtail tests/zqcheck tests/heatcheck || exit 1
 secs=${1:-45}
 zqd=${2:-./zqd}
 flags=${3:-}
@@ -34,5 +35,7 @@ echo "-- what client a received"
 ./tests/zqcheck "$out/received.zq" | tail -n 3 || fail=1
 echo "-- what zqd recorded"
 ./tests/zqcheck "$out"/BTCUSDT-*.zq | tail -n 3 || fail=1
+echo "-- zc going back and forth through it"
+./tests/heatcheck "$out"/BTCUSDT-*.zq 60 || fail=1
 [ $fail = 0 ] && echo "live: ok" || echo "live: FAIL"
 exit $fail

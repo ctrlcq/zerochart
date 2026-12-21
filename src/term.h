@@ -7,6 +7,7 @@ enum { GFX_NONE, GFX_DIRECT, GFX_SHM };
 struct term {
     int cols, rows, cell_w, cell_h;
     int gfx;                    /* how pixels get to the terminal */
+    int kbd;                    /* kitty keyboard: keys come with press, repeat and release */
     uint8_t *canvas;            /* without graphics: RGB, shown as ▀ half blocks */
     int cw, ch;
     size_t canvas_cap;

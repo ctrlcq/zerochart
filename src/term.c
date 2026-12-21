@@ -80,7 +80,7 @@ static int detect(struct term *t) {
         close(fd);
     }
     b64[base64((const uint8_t *)name, strlen(name), b64)] = 0;
-    term_printf(t, "\033_Gi=31,s=1,v=1,a=q,t=s,f=24;%s\033\\\033_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\033\\\033[c", b64);
+    term_printf(t, "\033_Gi=31,s=1,v=1,a=q,t=s,f=24;%s\033\\\033_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\033\\\033[?u\033[c", b64);
     term_flush(t);
 
     char r[512];
@@ -98,6 +98,11 @@ static int detect(struct term *t) {
     }
     r[n] = 0;
     shm_unlink(name);            /* if the terminal read it, it's gone already */
+    for (char *q = r; (q = strstr(q, "\033[?")); q += 3) {      /* "\033[?<flags>u": kitty keyboard */
+        char *e = q + 3;
+        while (*e >= '0' && *e <= '9') e++;
+        if (*e == 'u') t->kbd = 1;
+    }
     if (strstr(r, "i=31;OK")) return GFX_SHM;
     if (strstr(r, "i=32;OK")) return GFX_DIRECT;
     return GFX_NONE;
@@ -117,11 +122,13 @@ int term_open(struct term *t) {
     /* own screen, no cursor, and no wrapping: text that hits the edge stops there instead of
      * scrolling everything up */
     term_printf(t, "\033[?1049h\033[?25l\033[?7l\033[2J");
+    if (t->kbd) term_printf(t, "\033[>3u");     /* keys as escape codes, with press/repeat/release */
     term_flush(t);
     return 0;
 }
 
 void term_close(struct term *t) {
+    if (t->kbd) term_printf(t, "\033[<u");
     term_printf(t, "\033[0m\033[?7h\033[?25h\033[?1049l");
     term_flush(t);
     tcsetattr(0, TCSAFLUSH, &saved);

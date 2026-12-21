@@ -5,6 +5,7 @@
 /tests/zqtail
 /tests/unit
 /tests/zqcheck
+/tests/heatcheck
 /tests/bench
 /tests/out/
 *.zq

@@ -34,6 +34,10 @@ tests/unit: tests/unit.c $(LIB) $(HDR)
 tests/zqcheck: tests/zqcheck.c src/zq.c src/book.c $(HDR)
 	$(CC) $(CPPFLAGS) $(DEBUG) $(WARN) $(LDFLAGS) -o $@ tests/zqcheck.c src/zq.c src/book.c -lm
 
+# Jumps back and forth through a .zq, checks every frame against one drawn from scratch.
+tests/heatcheck: tests/heatcheck.c src/heat.c src/zq.c $(HDR)
+	$(CC) $(CPPFLAGS) $(DEBUG) $(WARN) $(LDFLAGS) -o $@ tests/heatcheck.c src/heat.c src/zq.c -lm
+
 tests/bench: tests/bench.c $(LIB) $(HDR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(LDFLAGS) -o $@ tests/bench.c $(LIB) $(LIBS)
 
@@ -48,6 +52,6 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/zqd $(DESTDIR)$(PREFIX)/bin/zc
 
 clean:
-	rm -rf zqd zqd-debug zc zc-debug tests/zqtail tests/unit tests/zqcheck tests/bench tests/out
+	rm -rf zqd zqd-debug zc zc-debug tests/zqtail tests/unit tests/zqcheck tests/heatcheck tests/bench tests/out
 
 .PHONY: all test install uninstall clean

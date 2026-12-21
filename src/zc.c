@@ -139,6 +139,16 @@ static const char *fmt_ns(double ns, char *b) {
     return b;
 }
 
+/* 25 ms, 1.5 s, 4 min, 1h 20m */
+static const char *fmt_dur(int64_t ns, char *b) {
+    double s = ns / 1e9;
+    if (s < 1) snprintf(b, 32, "%g ms", ns / 1e6);
+    else if (s < 60) snprintf(b, 32, "%g s", round(s * 10) / 10);
+    else if (s < 3600) snprintf(b, 32, "%d min", (int)(s / 60 + .5));
+    else snprintf(b, 32, "%dh %dm", (int)(s / 3600), (int)(s / 60) % 60);
+    return b;
+}
+
 /* ---- state */
 
 static struct {
@@ -146,7 +156,14 @@ static struct {
     struct heat h;
     struct tape tape;
     const struct font *font;
-    int ready, follow, dirty, rebuild, target, axis_cols;
+    int ready, dirty, rebuild, axis_cols;
+
+    /* where the view is going: it glides there */
+    int live, fit, refit;       /* right edge on now; price range fits what's on screen */
+    int64_t end;                /* the column at the right edge */
+    double et, vt;              /* where end and view are headed */
+    int held[4];                /* arrow keys down (kitty tells us when they're let go) */
+    int64_t held_at[4], held_seen[4], nav_at;
     double tick;
     int64_t dt;                 /* -d */
     int precision;
@@ -189,18 +206,68 @@ static void set_symbol(const char *json, size_t n) {
     resized = 1;
 }
 
-/* Price per row stays a power of two times the tick, so every row covers the same number
- * of ticks and the heatmap doesn't stripe. */
-static void fit_price(double price, int rows) {
-    double dp = z.h.book.tick;
-    while (rows * dp * 2 < price * 0.002) dp *= 2;
-    z.h.dp = dp;
+/* ---- zoom steps. A row is a whole number of ticks, or a tick is a whole number of rows, so
+ * every row covers the same amount and the heatmap doesn't stripe. */
+
+static double dp_snap(double want) {            /* the smallest allowed step >= want */
+    double tick = z.h.book.tick;
+    if (want >= tick) return ceil(want / tick - 1e-9) * tick;
+    int n = want > 0 ? (int)floor(tick / want) : 16;
+    return tick / (n < 1 ? 1 : n > 16 ? 16 : n);
 }
+
+static double dp_step(double dp, int out) {     /* about 1.25x */
+    double tick = z.h.book.tick;
+    if (dp >= tick * .999) {
+        long m = lround(dp / tick), a = lround(m * 1.25), b = lround(m / 1.25);
+        if (out) return (double)(a > m + 1 ? a : m + 1) * tick;
+        if (m == 1) return tick / 2;
+        return (double)(b < m - 1 ? b : m - 1) * tick;
+    }
+    long n = lround(tick / dp), a = lround(n * 1.25), b = lround(n / 1.25);
+    if (out) return n <= 2 ? tick : tick / (double)(b < n - 1 ? b : n - 1);
+    return tick / (double)((a > n + 1 ? a : n + 1) > 16 ? 16 : (a > n + 1 ? a : n + 1));
+}
+
+static int64_t dt_step(int64_t dt, int out) {   /* 1 1.5 2 2.5 3 4 5 6 8 10 ms ... about 1.25x */
+    static const double M[] = { 1, 1.5, 2, 2.5, 3, 4, 5, 6, 8 };
+    double ms = dt / 1e6, pick = ms;
+    for (double p = 1; p <= 1e6; p *= 10)
+        for (int i = 0; i < 9; i++) {
+            double v = M[i] * p;
+            if (out && v > ms * 1.001 && pick == ms) pick = v;
+            if (!out && v < ms * .999) pick = v;
+        }
+    if (pick > 3600000) pick = 3600000;
+    return (int64_t)(pick * 1e6);
+}
+
+static void fit_price(double price, int rows) { z.h.dp = dp_snap(price * 0.001 / rows); }
 
 static void center(double price) {
     heat_center(&z.h, price);
-    z.target = z.h.view;
+    z.vt = z.h.view;
     z.rebuild = 1;
+}
+
+/* Fit the price range on screen with 10% to spare top and bottom. It only re-zooms when it's
+ * clearly off (over 90% or under 40% of the height) and otherwise just slides, so it doesn't
+ * keep jumping. */
+static void fit(int force) {
+    struct heat *h = &z.h;
+    double lo, hi;
+    if (!h->top || !heat_range(h, &lo, &hi)) return;
+    double range = hi - lo, want = dp_snap(range / 0.8 / h->h);
+    if (want < h->book.tick) want = h->book.tick;
+    double top = h->top - z.vt * h->dp, r_hi = (top - hi) / h->dp, r_lo = (top - lo) / h->dp;
+    int big = range > 0.9 * h->h * h->dp, small = range < 0.4 * h->h * h->dp && want < h->dp;
+    int off = r_hi < 0.05 * h->h || r_lo > 0.95 * h->h;
+    if ((force || big || small) && fabs(want - h->dp) > h->book.tick * 1e-6) {
+        h->dp = want;
+        center((lo + hi) / 2);
+        return;
+    }
+    if (force || off || big) z.vt = (h->top - (lo + hi) / 2) / h->dp - h->h / 2.0;
 }
 
 static double view_mid(void) { return z.h.top - (z.h.view + z.h.h / 2.0) * z.h.dp; }
@@ -447,15 +514,22 @@ static void layout(void) {
 static void status(struct term *t) {
     int64_t n0 = now(CLOCK_MONOTONIC);
     if (n0 - z.stats_at > 250 * MS || !z.stats[0]) {
-        char a[16], b[16], c[16];
+        char a[16], b[16], c[16], col[32], where[64] = "";
         const char *sep = "\033[38;2;60;66;78m \xe2\x94\x82 \033[38;2;140;148;160m";
+        fmt_dur(z.h.dt, col);
+        if (!z.live) {
+            char back[32];
+            int64_t now_col = z.h.dt ? (z.replay ? z.vnow : z.last_ts) / z.h.dt : 0;
+            snprintf(where, sizeof where, ", back %s", fmt_dur((now_col - z.end) * z.h.dt, back));
+        }
+        if (z.fit) strcat(where, ", fit");
         if (z.replay)
-            snprintf(z.stats, sizeof z.stats, "replay %gx%s%s%g ms a column%sdraw %s", z.speed,
-                     z.paused ? (z.upto == z.tape.n ? ", end" : ", paused") : "", sep, z.h.dt / 1e6, sep,
+            snprintf(z.stats, sizeof z.stats, "replay %gx%s%s%s%s a column%sdraw %s", z.speed,
+                     z.paused ? (z.upto == z.tape.n ? ", end" : ", paused") : "", where, sep, col, sep,
                      fmt_ns(win_p50(&z.draw_w), c));
         else
-            snprintf(z.stats, sizeof z.stats, "live%sexchange to screen %s%srelay to screen %s%s%g ms a column%sdraw %s",
-                     sep, fmt_ns(win_p50(&z.exch_w), a), sep, fmt_ns(win_p50(&z.screen_w), b), sep, z.h.dt / 1e6, sep,
+            snprintf(z.stats, sizeof z.stats, "live%s%sexchange to screen %s%srelay to screen %s%s%s a column%sdraw %s",
+                     where, sep, fmt_ns(win_p50(&z.exch_w), a), sep, fmt_ns(win_p50(&z.screen_w), b), sep, col, sep,
                      fmt_ns(win_p50(&z.draw_w), c));
         z.stats_at = n0;
     }
@@ -463,7 +537,7 @@ static void status(struct term *t) {
     snprintf(s, sizeof s,
              "\033[%d;1H\033[48;2;17;20;27m\033[K \033[1;38;2;225;230;235m%s\033[22;38;2;60;66;78m \xe2\x94\x82 "
              "\033[38;2;140;148;160m%s\033[38;2;60;66;78m \xe2\x94\x82 \033[38;2;95;102;115m%s\033[0m",
-             t->rows, z.name, z.stats, z.note[0] ? z.note : "q  +- time  [] price  \xe2\x86\x91\xe2\x86\x93 pan  f follow  space ,.");
+             t->rows, z.name, z.stats, z.note[0] ? z.note : "q  arrows pan  +- time  [] price  f fit  space ,.");
     if (!strcmp(s, z.bar)) return;
     strcpy(z.bar, s);
     term_printf(t, "%s", s);
@@ -494,44 +568,133 @@ static void draw(void) {
 
 /* ---- keys */
 
-static void key(const char *k, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        char c = k[i];
-        if (c == 'q' || c == 3) quit = 1;
-        else if (c == '+' || c == '=') { if (z.h.dt > MS) z.h.dt /= 2; z.rebuild = 1; }
-        else if (c == '-') { if (z.h.dt < 3600000 * MS) z.h.dt *= 2; z.rebuild = 1; }
-        else if (c == ']' || c == '[') {         /* zoom the price around the middle of the screen */
-            double mid = view_mid();
-            z.h.dp = c == ']' ? z.h.dp / 2 : z.h.dp * 2;
-            center(mid);
-        } else if (c == 'f') {
-            z.follow = !z.follow;
-        } else if (c == ' ' && z.replay) z.paused = !z.paused;
-        else if (c == '.' && z.replay) z.speed *= 2;
-        else if (c == ',' && z.replay) z.speed /= 2;
-        else if (c == '\033' && i + 2 < n && k[i + 1] == '[' && (k[i + 2] == 'A' || k[i + 2] == 'B')) {
-            z.target += (k[i + 2] == 'A' ? -1 : 1) * z.h.h / 4;
-            z.follow = 0;
-            i += 2;
-        }
-        z.stats[0] = 0;
-        z.dirty = 1;
+enum { UP, DOWN, RIGHT, LEFT };                 /* in the order of their escape codes, A to D */
+#define ARROW 0x110000                          /* past the last codepoint */
+#define TAP 8                                   /* a tap moves 1/8 of the screen */
+#define SPEED 0.8                               /* holding moves 0.8 screens a second */
+
+static void history(void) {                     /* stop following now */
+    if (z.live) z.live = 0, z.et = (double)z.end;
+}
+
+static void tap(int a) {
+    if (a == UP || a == DOWN) {
+        z.vt += (a == UP ? -1 : 1) * z.h.h / (double)TAP;
+        z.fit = 0;
+    } else if (a == LEFT) {
+        history();
+        z.et -= z.h.w / (double)TAP;
+    } else if (!z.live) {
+        z.et += z.h.w / (double)TAP;
     }
 }
 
-/* Where the screen should be: follow the price with some slack, slide there smoothly, and only
- * redraw from scratch when it runs off what's kept. */
-static void scroll(void) {
-    double mid = heat_mid(&z.h);
-    if (z.follow && !isnan(mid)) {
-        double row = (z.h.top - mid) / z.h.dp - z.h.view;
-        if (row < z.h.h * .3 || row > z.h.h * .7) z.target = (int)((z.h.top - mid) / z.h.dp - z.h.h / 2.0);
-    }
-    if (z.target < 0 || z.target > z.h.hb - z.h.h) {
-        center(z.h.top - (z.target + z.h.h / 2.0) * z.h.dp);
+static void press(int key, int ev) {
+    int64_t t = now(CLOCK_MONOTONIC);
+    if (key >= ARROW) {
+        int a = key - ARROW;
+        int64_t last = z.held_seen[a];
+        if (ev == 3) { z.held[a] = 0; return; }
+        z.held_seen[a] = t;
+        if (ev == 2 && z.t.kbd) return;         /* held: it's moving already */
+        if (!z.t.kbd && t - last < 200 * MS) {  /* no kitty keys: a quick repeat means held */
+            if (!z.held[a]) z.held[a] = 1, z.held_at[a] = t - 150 * MS;
+            return;
+        }
+        tap(a);
+        if (z.t.kbd) z.held[a] = 1, z.held_at[a] = t;
         return;
     }
-    int d = z.target - z.h.view;
+    if (ev == 3) return;
+    if (key == 'q' || key == 3) quit = 1;
+    else if (key == '+' || key == '=' || key == '-') {
+        int64_t dt = dt_step(z.h.dt, key == '-');
+        if (!z.live) z.et = (z.et + 1) * (double)z.h.dt / (double)dt - 1, z.end = llround(z.et);
+        z.h.dt = dt;                            /* keeps the right edge where it is */
+        z.rebuild = 1;
+    } else if (key == ']' || key == '[') {      /* around the middle of the screen */
+        double mid = view_mid();
+        z.h.dp = dp_step(z.h.dp, key == '[');
+        z.fit = 0;
+        center(mid);
+    } else if (key == 'f') {
+        z.fit = z.live = z.refit = 1;
+    } else if (key == ' ' && z.replay) z.paused = !z.paused;
+    else if (key == '.' && z.replay) z.speed *= 2;
+    else if (key == ',' && z.replay) z.speed /= 2;
+    else return;
+    z.stats[0] = 0;
+    z.dirty = 1;
+}
+
+/* Keys come as text, or as escape codes: "\033[A" for an arrow, and with kitty's keyboard
+ * protocol "\033[1;1:3A" (modifiers 1, event 3: released) or "\033[99;5u" (ctrl+c). */
+static void keys(const char *k, size_t n) {
+    for (size_t i = 0; i < n;) {
+        int key, mods = 1, ev = 1;
+        if (k[i] == '\033' && i + 1 < n && k[i + 1] == '[') {
+            int v[2][2] = { { -1, -1 }, { -1, -1 } }, f = 0, s = 0;
+            size_t j = i + 2;
+            for (; j < n && ((k[j] >= '0' && k[j] <= '9') || k[j] == ';' || k[j] == ':'); j++) {
+                if (k[j] == ';') f++, s = 0;
+                else if (k[j] == ':') s++;
+                else if (f < 2 && s < 2) v[f][s] = (v[f][s] < 0 ? 0 : v[f][s] * 10) + k[j] - '0';
+            }
+            if (j >= n) break;
+            i = j + 1;
+            if (v[1][0] > 0) mods = v[1][0];
+            if (v[1][1] > 0) ev = v[1][1];
+            if (k[j] >= 'A' && k[j] <= 'D') key = ARROW + k[j] - 'A';
+            else if (k[j] == 'u' && v[0][0] > 0) key = v[0][0];
+            else continue;
+            if ((mods - 1) & 4 && key == 'c') key = 3;
+        } else {
+            key = (unsigned char)k[i++];
+        }
+        press(key, ev);
+    }
+}
+
+/* Where the view should be, a frame at a time: held arrows move it, then it glides there. */
+static void navigate(double secs, int64_t now_col) {
+    int64_t t = now(CLOCK_MONOTONIC);
+    for (int a = 0; a < 4; a++) {
+        if (!z.held[a]) continue;
+        if (t - z.held_seen[a] > (z.t.kbd ? 1200 : 150) * MS) { z.held[a] = 0; continue; }   /* let go */
+        if (t - z.held_at[a] < 150 * MS) continue;                         /* a tap, so far */
+        if (a == UP || a == DOWN) {
+            z.vt += (a == UP ? -1 : 1) * z.h.h * SPEED * secs;
+            z.fit = 0;
+        } else {
+            if (a == LEFT) history();
+            if (!z.live) z.et += (a == LEFT ? -1 : 1) * z.h.w * SPEED * secs;
+        }
+    }
+    if (!z.live) {
+        double first = z.tape.n ? (double)(z.tape.ev[0].ts / z.h.dt) + z.h.w / 4.0 : 0;
+        if (z.et < first) z.et = first;         /* not past where the data starts */
+        if (z.et >= (double)now_col) z.live = 1;
+    }
+    if (z.live) {
+        z.end = now_col;
+        z.et = (double)now_col;
+    } else {
+        int64_t d = llround(z.et) - z.end;
+        if (d) z.end += d / 4 ? d / 4 : d > 0 ? 1 : -1;
+    }
+}
+
+/* Up and down: slide within the rows kept, redraw from scratch when it runs off them. */
+static void scroll(void) {
+    if (z.fit) fit(z.refit);
+    z.refit = 0;
+    if (z.rebuild) return;
+    int target = (int)lround(z.vt);
+    if (target < 0 || target > z.h.hb - z.h.h) {
+        center(z.h.top - (z.vt + z.h.h / 2.0) * z.h.dp);
+        return;
+    }
+    int d = target - z.h.view;
     if (!d) return;
     z.h.view += d / 6 ? d / 6 : d > 0 ? 1 : -1;
     z.dirty = 1;
@@ -546,7 +709,11 @@ static int ppm(const char *out, int w, int h, double at) {
     z.font = &FONTS[0];
     heat_resize(&z.h, w, h);
     z.h.dot = h / 180.f;
-    heat_advance(&z.h, &z.tape, upto);
+    int64_t last = 0;
+    for (size_t i = 0; i < upto; i++)
+        if (z.tape.ev[i].ts > last) last = z.tape.ev[i].ts;
+    int64_t right = last / z.h.dt;
+    heat_goto(&z.h, &z.tape, upto, right);
     double mid = heat_mid(&z.h);
     if (isnan(mid)) { fprintf(stderr, "zc: no book at that point\n"); return 1; }
     double lo = mid, hi = mid;              /* frame where it traded, with some room */
@@ -555,11 +722,11 @@ static int ppm(const char *out, int w, int h, double at) {
             if (z.h.dots[i].price < lo) lo = z.h.dots[i].price;
             if (z.h.dots[i].price > hi) hi = z.h.dots[i].price;
         }
-    z.h.dp = z.h.book.tick;
-    while ((hi - lo) * 1.4 > h * z.h.dp) z.h.dp *= 2;
+    z.h.dp = dp_snap((hi - lo) / 0.8 / h);
+    if (z.h.dp < z.h.book.tick) z.h.dp = z.h.book.tick;
     heat_center(&z.h, (lo + hi) / 2);
     int64_t t0 = now(CLOCK_MONOTONIC);
-    heat_rebuild(&z.h, &z.tape, upto);
+    heat_rebuild(&z.h, &z.tape, upto, right);
     int64_t t1 = now(CLOCK_MONOTONIC);
     heat_set_ref(&z.h, heat_sample_ref(&z.h));
     int64_t a, b, t2 = now(CLOCK_MONOTONIC);
@@ -591,8 +758,8 @@ static void usage(FILE *f) {
                "       zc -P out.ppm [-g WxH] [-a secs] [-d ms] file.zq   one frame to a file\n"
                "  -d ms   time per column (default 100)\n"
                "  -r x    replay speed (default 1)\n"
-               "keys:  q quit, + - time zoom, [ ] price zoom, up/down pan, f follow the price,\n"
-               "       space pause, , . slower/faster (replay)\n");
+               "keys:  q quit, arrows pan (hold to keep going), + - time zoom, [ ] price zoom,\n"
+               "       f back to now and fit the price, space pause, , . slower/faster (replay)\n");
 }
 
 int main(int argc, char **argv) {
@@ -616,7 +783,7 @@ int main(int argc, char **argv) {
         }
     }
     const char *arg = optind < argc ? argv[optind] : NULL;
-    z.follow = 1;
+    z.live = z.fit = 1;
     if (z.speed <= 0) z.speed = 1;
 
     if (arg && strstr(arg, ".zq")) {
@@ -646,14 +813,15 @@ int main(int argc, char **argv) {
 
     while (!quit) {
         int64_t t = now(CLOCK_MONOTONIC);
-        int moving = z.dirty || z.h.view != z.target || (z.replay && !z.paused) || (!z.replay && z.synced);
+        int moving = z.dirty || z.h.view != lround(z.vt) || z.end != llround(z.et) || z.held[0] || z.held[1] ||
+                     z.held[2] || z.held[3] || (z.replay && !z.paused) || (!z.replay && z.synced);
         int wait = moving ? (int)((z.drawn_at + 4 * MS - t) / MS) : 250;
         struct pollfd p[2] = { { 0, POLLIN, 0 }, { z.fd, POLLIN, 0 } };
         poll(p, z.fd >= 0 ? 2 : 1, wait < 0 ? 0 : wait > 250 ? 250 : wait);
         if (p[0].revents & POLLIN) {
             char k[64];
             ssize_t n = read(0, k, sizeof k);
-            if (n > 0) key(k, (size_t)n);
+            if (n > 0) keys(k, (size_t)n);
         }
         if (z.fd >= 0 && p[1].revents) live_read();
         t = now(CLOCK_MONOTONIC);
@@ -675,14 +843,15 @@ int main(int argc, char **argv) {
             clock = z.last_ts ? z.last_ts + (since < 5000 * MS ? since : 5000 * MS) : 0;
         }
 
-        if (z.upto > z.h.cursor && !z.rebuild) heat_advance(&z.h, &z.tape, z.upto), z.dirty = 1;
-        if (!z.rebuild && z.h.top && clock && heat_tick(&z.h, clock)) z.dirty = 1;
+        if (!clock) continue;
+        navigate((t - z.nav_at) / 1e9, clock / z.h.dt);
+        z.nav_at = t;
+        if (!z.rebuild && heat_goto(&z.h, &z.tape, z.upto, z.end)) z.dirty = 1;
         double mid = heat_mid(&z.h);
         if (!isnan(mid) && !z.h.top) { fit_price(mid, z.h.h); layout(); }
         if (z.h.top && !z.rebuild) scroll();
         if (z.rebuild) {
-            heat_rebuild(&z.h, &z.tape, z.upto);
-            if (clock) heat_tick(&z.h, clock);
+            heat_rebuild(&z.h, &z.tape, z.upto, z.end);
             z.rebuild = 0;
             z.dirty = 1;
             z.ref_at = 0;
