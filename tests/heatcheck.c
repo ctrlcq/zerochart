@@ -10,6 +10,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <math.h>
+
+#include "../src/book.h"
 #include "../src/heat.h"
 
 static int setup(struct heat *h, const struct zq_data *d, int64_t dt, double dp) {
@@ -17,7 +20,7 @@ static int setup(struct heat *h, const struct zq_data *d, int64_t dt, double dp)
     h->dt = dt;
     if (heat_resize(h, 700, 300)) return -1;
     h->dot = 4;
-    h->dp = dp;
+    heat_zoom(h, dp);
     struct tape t = { .ev = d->events, .n = d->count };
     int64_t k = (d->events[d->count / 2].ts) / dt;
     heat_goto(h, &t, t.n, k);
@@ -36,10 +39,32 @@ int main(int argc, char **argv) {
         return 1;
     }
     int jumps = argc > 2 ? atoi(argv[2]) : 200, bad = 0;
-    /* time per column and price per row: 4 ticks a row, 13 (columns made from the one before
-     * matter most there), and a fifth of a tick (they can't be) */
+    /* a hole in the middle: 20 seconds of nobody recording, then the whole book again */
+    size_t cut = d.count / 2, len = 0, cap = 0;
+    int64_t hole = 0, back;
+    struct zq_event *snap = NULL;
+    struct book bk = { 0 };
+    for (size_t i = 0; i < cut; i++) {
+        const struct zq_event *e = &d.events[i];
+        if (e->ts > hole) hole = e->ts;
+        if (zq_action(e) == ZQ_R) book_clear(&bk);
+        if (zq_action(e) <= ZQ_M) book_put(&bk, zq_side(e), e->price, zq_action(e) == ZQ_C ? 0 : e->size, zq_id(e));
+    }
+    back = hole + 20000000000;
+    if (!book_events(&bk, back, &snap, &len, &cap)) return 1;
+    struct zq_event *ev = malloc((d.count + len) * sizeof *ev);
+    if (!ev) return 1;
+    memcpy(ev, d.events, cut * sizeof *ev);
+    memcpy(ev + cut, snap, len * sizeof *ev);
+    memcpy(ev + cut + len, d.events + cut, (d.count - cut) * sizeof *ev);
+    d.count += len;
+    for (size_t i = cut + len; i < d.count; i++) ev[i].ts += back - hole;
+    d.events = ev;
+    book_free(&bk);
+    free(snap);
+    /* time per column and price per row: bands of 20 ticks, 1000 (many levels in each), and one */
     const struct { int64_t dt; double dp; } cases[] = {
-        { 25000000, 0.04 }, { 100000000, 0.04 }, { 1000000000, 0.04 }, { 100000000, 0.13 }, { 100000000, 0.002 },
+        { 25000000, 0.04 }, { 100000000, 0.04 }, { 1000000000, 0.04 }, { 100000000, 2 }, { 100000000, 0.002 },
     };
     struct tape t = { .ev = d.events, .n = d.count };
     srand(1);
@@ -60,11 +85,11 @@ int main(int argc, char **argv) {
         struct span what[2];
         struct marks mk = { 0 };
         uint8_t *tile = calloc((size_t)128 * a.h, 4);
-        size_t off = 0;
+        size_t off = 0, sums = 0;
         heat_rebuild(&a, &own, own.n, prev);
         heat_compose(&a, what);
         b.ref = a.ref;
-        b.ref_dp = a.ref_dp;
+        b.ref_band = a.ref_band;
         uint8_t *m = malloc((size_t)a.w * a.hb * 3);
         memcpy(m, a.comp, (size_t)a.w * a.hb * 3);
         for (int i = 0; i < jumps; i++) {
@@ -100,6 +125,16 @@ int main(int argc, char **argv) {
                 for (int64_t k = what[s].lo; k <= what[s].hi; k++, sent += small)
                     for (int r = 0; r < a.hb; r++) memcpy(m + r * stride + k % a.w * 3, a.comp + r * stride + k % a.w * 3, 3);
             seen += small && !all;
+            /* the newest column against the book: a band has everything from its price up to the next */
+            double full = 0, top = a.top / 0.01;
+            for (int q = 0; q < a.nb; q++) {
+                int64_t from = llround(top) - (q + 1) * a.band - a.book.base;
+                for (int64_t l = from < 0 ? 0 : from; l < from + a.band && l < a.book.n; l++)
+                    full += a.book.size[0][l] + a.book.size[1][l];
+                float cell = a.cell[a.k % a.w * a.hb + q];
+                sums += fabs(full - cell) > 1e-3 + full * 1e-5;
+                full = 0;
+            }
             heat_rebuild(&b, &t, t.n, end);
             heat_compose(&b, what);
             if (heat_set_ref(&a, b.ref)) {      /* a rebuild picks its colour scale: zc does that each second */
@@ -113,7 +148,9 @@ int main(int argc, char **argv) {
             for (size_t j = 0; j < n; j++) diff += m[j] != b.comp[j];
             /* Zooming draws the best bid/ask and the trades on their own, at any zoom. At this one, over
              * the plain heatmap, that has to give the same picture. Where bubbles overlap, blending them
-             * into each other first rounds differently: up to 5 of 255 off. */
+             * into each other first rounds differently: up to 12 of 255 off where there are many. */
+            for (int64_t k = b.k - b.w + 1; k <= b.k; k++)      /* in the hole there's nothing at all */
+                for (int q = 0; k > hole / dt && k < back / dt && q < b.nb; q++) sums += b.cell[k % b.w * b.hb + q] != 0;
             marks_take(&mk, &b);
             struct cam c = { b.top - b.view * b.dp, b.dp, (double)(b.k + 1) * (double)dt, (double)dt };
             for (int x0 = 0; x0 < b.w; x0 += 128) {
@@ -124,12 +161,13 @@ int main(int argc, char **argv) {
                         const uint8_t *p = tile + ((size_t)r * tw + x) * 4;
                         size_t at = (size_t)(b.view + r) * stride + (size_t)((b.k - b.w + 1 + x0 + x) % b.w) * 3;
                         for (int c3 = 0; c3 < 3; c3++)
-                            off += abs(b.pix[at + c3] + (p[c3] - b.pix[at + c3]) * p[3] / 255 - b.comp[at + c3]) > 8;
+                            off += abs(b.pix[at + c3] + (p[c3] - b.pix[at + c3]) * p[3] / 255 - b.comp[at + c3]) > 12;
                         off += p[3] && (r < r0 || r > r1);
                     }
                 memset(tile, 0, (size_t)tw * b.h * 4);
             }
-            if (diff || a.k != b.k || heat_mid(&a) != heat_mid(&b)) {
+            double mid = heat_mid(&a), mid_b = heat_mid(&b);        /* none in the hole */
+            if (diff || a.k != b.k || (mid != mid_b && !(isnan(mid) && isnan(mid_b)))) {
                 if (bad < 5) {
                     int64_t c0 = INT64_MAX, c1 = INT64_MIN;     /* which columns, from the right edge */
                     for (size_t j = 0; j < n; j++)
@@ -148,20 +186,23 @@ int main(int argc, char **argv) {
             prev = end;
         }
         long each = seen ? (long)(sent / seen) : 0;     /* a step of up to 40 columns has to stay cheap */
-        if (each > 150 || off) bad++;
-        printf("dt %4lld ms, %5.3f a row: %d jumps, %zu checkpoints, %zu events trimmed, %ld of %d columns sent a step, "
-               "%zu marks off, %d wrong\n", (long long)(dt / 1000000), cases[z].dp, jumps, a.ncp, lost, each, a.w, off, bad);
+        if (each > 150 || off || sums) bad++;
+        printf("dt %4lld ms, bands of %4lld ticks, %d px: %d jumps, %zu checkpoints, %zu events trimmed, %ld of %d columns "
+               "sent a step, %zu sums off, %zu marks off, %d wrong\n", (long long)(dt / 1000000), (long long)a.band, a.px,
+               jumps, a.ncp, lost, each, a.w, sums, off, bad);
         marks_free(&mk);
         free(tile);
         heat_free(&a);
         heat_free(&b);
         free(m);
+        free(ev);
         return bad != 0;
     }
     for (size_t z = 0; z < sizeof cases / sizeof *cases; z++) {
         int st;
         bad += waitpid(pid[z], &st, 0) < 0 || st;
     }
+    free(ev);
     puts(bad ? "heatcheck: FAILED" : "heatcheck: ok");
     return bad != 0;
 }

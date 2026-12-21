@@ -35,8 +35,8 @@ tests/zqcheck: tests/zqcheck.c src/zq.c src/book.c $(HDR)
 	$(CC) $(CPPFLAGS) $(DEBUG) $(WARN) $(LDFLAGS) -o $@ tests/zqcheck.c src/zq.c src/book.c -lm
 
 # Jumps back and forth through a .zq, checks every frame against one drawn from scratch.
-tests/heatcheck: tests/heatcheck.c src/heat.c src/zq.c $(HDR)
-	$(CC) $(CPPFLAGS) $(DEBUG) $(WARN) $(LDFLAGS) -o $@ tests/heatcheck.c src/heat.c src/zq.c -lm
+tests/heatcheck: tests/heatcheck.c src/heat.c src/zq.c src/book.c $(HDR)
+	$(CC) $(CPPFLAGS) $(DEBUG) $(WARN) $(LDFLAGS) -o $@ tests/heatcheck.c src/heat.c src/zq.c src/book.c -lm
 
 # Serves a recording as if it were live, history included.
 tests/zqplay: tests/zqplay.c $(LIB) $(HDR)

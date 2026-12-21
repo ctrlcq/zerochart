@@ -212,27 +212,20 @@ static void set_symbol(const char *json, size_t n) {
     resized = 1;
 }
 
-/* ---- zoom steps. A row is a whole number of ticks, or a tick is a whole number of rows, so
- * every row covers the same amount and the heatmap doesn't stripe. */
+/* ---- zoom steps */
 
-static double dp_snap(double want) {            /* the smallest allowed step >= want */
-    double tick = z.h.book.tick;
-    if (want >= tick) return ceil(want / tick - 1e-9) * tick;
-    int n = want > 0 ? (int)floor(tick / want) : 16;
-    return tick / (n < 1 ? 1 : n > 16 ? 16 : n);
+static double dp_snap(double want) {            /* the nearest step there is */
+    int64_t band;
+    int px;
+    return heat_snap(&z.h, want, &band, &px);
 }
 
-static double dp_step(double dp, int out) {     /* about 1.25x */
-    double tick = z.h.book.tick;
-    if (dp >= tick * .999) {
-        long m = lround(dp / tick), a = lround(m * 1.25), b = lround(m / 1.25);
-        if (out) return (double)(a > m + 1 ? a : m + 1) * tick;
-        if (m == 1) return tick / 2;
-        return (double)(b < m - 1 ? b : m - 1) * tick;
+static double dp_step(double dp, int out) {     /* about 1.25x, or whatever's next */
+    for (double f = 1.2; f < 4; f += .1) {
+        double to = dp_snap(out ? dp * f : dp / f);
+        if (fabs(to / dp - 1) > 1e-6) return to;
     }
-    long n = lround(tick / dp), a = lround(n * 1.25), b = lround(n / 1.25);
-    if (out) return n <= 2 ? tick : tick / (double)(b < n - 1 ? b : n - 1);
-    return tick / (double)((a > n + 1 ? a : n + 1) > 16 ? 16 : (a > n + 1 ? a : n + 1));
+    return dp;
 }
 
 static int64_t dt_step(int64_t dt, int out) {   /* 1 1.5 2 2.5 3 4 5 6 8 10 ms ... about 1.25x */
@@ -247,8 +240,6 @@ static int64_t dt_step(int64_t dt, int out) {   /* 1 1.5 2 2.5 3 4 5 6 8 10 ms .
     if (pick > 3600000) pick = 3600000;
     return (int64_t)(pick * 1e6);
 }
-
-static void fit_price(double price, int rows) { z.h.dp = dp_snap(price * 0.001 / rows); }
 
 static void center(double price) {
     heat_center(&z.h, price);
@@ -266,13 +257,12 @@ static void fit(int force) {
     if (!h->top || !heat_range(h, &lo, &hi)) return;
     double range = hi - lo;
     int big = range > 0.9 * h->h * h->dp;
-    double want = dp_snap(range / (big && !force ? 0.7 : 0.8) / h->h);
-    if (want < h->book.tick) want = h->book.tick;
+    double want = dp_snap(fmax(range / (big && !force ? 0.7 : 0.8) / h->h, h->book.tick));
     double top = h->top - z.vt * h->dp, r_hi = (top - hi) / h->dp, r_lo = (top - lo) / h->dp;
     int small = range < 0.4 * h->h * h->dp && want < h->dp;
     int off = r_hi < 0.05 * h->h || r_lo > 0.95 * h->h;
     if ((force || big || small) && fabs(want - h->dp) > h->book.tick * 1e-6) {
-        h->dp = want;
+        heat_zoom(h, want);
         center((lo + hi) / 2);
         return;
     }
@@ -348,6 +338,8 @@ static void frame(const struct zq_frame *f, const char *p) {
         lost("missed a frame");
         return;
     }
+    /* the relay lost the exchange and has it back: what's drawn since then wasn't the book */
+    if (!old && z.h.top && z.tape.n && zq_action(&first) == ZQ_R) z.rebuild = 1;
     z.seq = f->seq;
     if (tape_add(&z.tape, (const struct zq_event *)p, f->count)) { lost("out of memory"); return; }
     const struct zq_event *e = z.tape.ev + z.tape.n - f->count;     /* p may not be aligned */
@@ -700,7 +692,7 @@ static void cells_draw(void) {
     term_present_cells(t);
     if (!z.h.top) return;
     double mid = heat_mid(&z.h), top = z.h.top - z.h.view * z.h.dp, step = nice_step(z.h.dp, 6, z.h.book.tick);
-    int img = t->cols - z.axis_cols, d = decimals(step, z.precision), mid_row = (int)((top - mid) / z.h.dp / 2);
+    int img = t->cols - z.axis_cols, d = decimals(step, z.precision), mid_row = isnan(mid) ? -1 : (int)((top - mid) / z.h.dp / 2);
     for (int r = 0; r < t->rows - 1; r++) term_printf(t, "\033[%d;%dH\033[0m\033[K", r + 1, img + 1);
     for (double p = floor(top / step) * step; (top - p) / z.h.dp < z.h.h; p -= step)
         term_printf(t, "\033[%d;%dH\033[38;2;125;133;145m %.*f", (int)((top - p) / z.h.dp / 2) + 1, img + 1, d, p);
@@ -724,8 +716,7 @@ static int tip_lines(char s[4][48]) {
     int row = (int)floor((h->top - price) / h->dp), side = 0, n = 0;
     if (k <= 0 || row < 0 || row >= h->hb) return 0;
     const struct dot *d = heat_dot_at(h, k, row);
-    float size = heat_level_at(h, k, &row, z.t.gfx ? 3 : 0, &side);     /* levels are thin: near is enough */
-    if (size > 0) price = h->top - (row + .5) * h->dp;
+    float size = heat_level_at(h, k, row, &side);
     snprintf(s[n++], 48, "%.*f", z.precision, floor_tick(price));
     int64_t ts = k * h->dt;
     time_t sec = ts / 1000000000;
@@ -873,6 +864,7 @@ static void layout(void) {
     int cols = t->cols - z.axis_cols, rows = t->rows - 1;
     if (cols < 4) cols = 4;
     if (rows < 2) rows = 2;
+    z.h.min_px = !t->gfx ? 2 : t->cell_h >= 34 ? 10 : 5;
     heat_resize(&z.h, t->gfx ? cols * t->cell_w : cols, t->gfx ? rows * t->cell_h : rows * 2);
     z.h.dot = t->gfx ? t->cell_h / 5.f : .7f;
     if (t->gfx) {
@@ -1003,7 +995,7 @@ static void zoom_time(int out, double x) {
 static void zoom_price(int out, double y) {
     double price = z.h.top - (z.h.view + y) * z.h.dp, dp = dp_step(z.h.dp, out);
     if (dp == z.h.dp) return;
-    z.h.dp = dp;
+    heat_zoom(&z.h, dp);
     z.fit = 0;
     center(price);
     z.h.view = (int)lround((z.h.top - price) / dp - y);
@@ -1227,8 +1219,7 @@ static int ppm(const char *out, int w, int h, double at) {
             if (z.h.dots[i].price < lo) lo = z.h.dots[i].price;
             if (z.h.dots[i].price > hi) hi = z.h.dots[i].price;
         }
-    z.h.dp = dp_snap((hi - lo) / 0.8 / h);
-    if (z.h.dp < z.h.book.tick) z.h.dp = z.h.book.tick;
+    heat_zoom(&z.h, fmax((hi - lo) / 0.8 / h, z.h.book.tick));
     heat_center(&z.h, (lo + hi) / 2);
     int64_t t0 = now(CLOCK_MONOTONIC);
     heat_rebuild(&z.h, &z.tape, upto, right);
@@ -1360,7 +1351,7 @@ int main(int argc, char **argv) {
         z.nav_at = t;
         if (!z.rebuild && heat_goto(&z.h, &z.tape, z.upto, z.end)) z.dirty = 1;
         double mid = heat_mid(&z.h);
-        if (!isnan(mid) && !z.h.top) { fit_price(mid, z.h.h); layout(); z.refit = 1; }
+        if (!isnan(mid) && !z.h.top) { heat_zoom(&z.h, mid * 0.001 / z.h.h); layout(); z.refit = 1; }
         if (z.h.top && !z.rebuild) scroll();
         if (z.rebuild) {
             rebuild();

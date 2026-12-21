@@ -129,20 +129,24 @@ static inline const uint8_t *shade(float v, float scale) {
     return lut[(int)x];
 }
 
+/* The rows of band i in one column. The last band can stick out at the bottom. */
+static inline void band_fill(uint8_t *col, size_t stride, int i, int px, int hb, const uint8_t *c) {
+    for (int r = i * px, end = r + px < hb ? r + px : hb; r < end; r++) memcpy(col + r * stride, c, 3);
+}
+
 static void color(struct heat *h, int64_t slot) {
     const float *c = h->cell + slot * h->hb;
     uint8_t *p = h->pix + slot * 3;
-    size_t stride = (size_t)h->w * 3;
     float scale = (SHADES - 1) / h->ref;
-    for (int r = 0, hb = h->hb; r < hb; r++, p += stride) memcpy(p, shade(c[r], scale), 3);
+    for (int i = 0; i < h->nb; i++) band_fill(p, (size_t)h->w * 3, i, h->px, h->hb, shade(c[i], scale));
 }
 
-/* The column before, plus the rows that changed. Neighbours share cache lines, so the copy
- * is cheap where colouring every row isn't. */
+/* The column before, plus the bands that changed. Neighbours share cache lines, so the copy
+ * is cheap where colouring every band isn't. */
 static void color_from(struct heat *h, int64_t slot, int64_t prev) {
     size_t stride = (size_t)h->w * 3;
     uint8_t *pix = h->pix;
-    int hb = h->hb, n = h->nchanged;
+    int hb = h->hb, px = h->px, n = h->nchanged;
     const int *changed = h->changed;
     if (prev != slot) {
         const uint8_t *q = pix + prev * 3;
@@ -151,25 +155,24 @@ static void color_from(struct heat *h, int64_t slot, int64_t prev) {
     }
     const float *c = h->cell + slot * hb;
     float scale = (SHADES - 1) / h->ref;
-    for (int i = 0; i < n; i++) memcpy(pix + changed[i] * stride + slot * 3, shade(c[changed[i]], scale), 3);
+    for (int i = 0; i < n; i++) band_fill(pix + slot * 3, stride, changed[i], px, hb, shade(c[changed[i]], scale));
 }
 
-/* Columns s0..s1-1 at once, in 64x64 blocks: cells are stored down columns and pixels along
- * rows, and a block of each fits in the L1 cache. */
+/* Columns s0..s1-1 at once, in blocks of about 64x64 pixels: cells are stored down columns and
+ * pixels along rows, and a block of each fits in the L1 cache. */
 static void color_span(struct heat *h, int s0, int s1) {
     size_t stride = (size_t)h->w * 3;
     const float *cell = h->cell;
     uint8_t *pix = h->pix;
-    int hb = h->hb;
+    int hb = h->hb, px = h->px, nb = h->nb, many = px < 64 ? 64 / px : 1;
     float scale = (SHADES - 1) / h->ref;
     for (int a = s0; a < s1; a += 64) {
         int b = a + 64 < s1 ? a + 64 : s1;
-        for (int r0 = 0; r0 < hb; r0 += 64) {
-            int r1 = r0 + 64 < hb ? r0 + 64 : hb;
+        for (int i0 = 0; i0 < nb; i0 += many) {
+            int i1 = i0 + many < nb ? i0 + many : nb;
             for (int s = a; s < b; s++) {
                 const float *c = cell + (size_t)s * hb;
-                uint8_t *p = pix + s * 3;
-                for (int r = r0; r < r1; r++) memcpy(p + r * stride, shade(c[r], scale), 3);
+                for (int i = i0; i < i1; i++) band_fill(pix + s * 3, stride, i, px, hb, shade(c[i], scale));
             }
         }
     }
@@ -204,7 +207,8 @@ int heat_init(struct heat *h, double tick) {
     memset(h, 0, sizeof *h);
     h->book.tick = tick > 0 ? tick : 0.01;
     h->dt = 100000000;               /* 100 ms a column, Binance's pace */
-    h->dp = h->book.tick;
+    h->min_px = 5;
+    heat_zoom(h, h->book.tick);
     h->ref = 1;
     h->dot = 4;
     h->dirty[0] = h->dirty[1] = NOTHING;
@@ -237,7 +241,7 @@ void heat_free(struct heat *h) {
     free(h->cp);
 }
 
-/* No column to start from: the next one sums every row. */
+/* No column to start from: the next one sums every band. */
 static void forget(struct heat *h) {
     for (int i = 0; i < h->nchanged; i++) h->is_changed[h->changed[i]] = 0;
     h->nchanged = 0;
@@ -293,28 +297,50 @@ int heat_resize(struct heat *h, int w, int rows) {
     if (!h->cell || !h->pix || !h->comp || !h->best_px[0] || !h->best_px[1] || !h->slot_k || !h->changed ||
         !h->is_changed)
         return -1;
+    heat_zoom(h, h->dp);
     blank(h);
     return 0;
+}
+
+double heat_snap(const struct heat *h, double dp, int64_t *band, int *px) {
+    static const int ROUND[] = { 1, 2, 5 };
+    double tick = h->book.tick, rows = tick / dp;
+    int64_t b = 1, p = 1, most = h->min_px * 4;         /* a tick can't get bigger than that */
+    for (int i = 1; rows < h->min_px - 1e-6 && p < 1000000000000; i++) {    /* the first that's tall enough */
+        int64_t was = b;
+        if (i % 3 == 0) p *= 10;
+        b = p * ROUND[i % 3];
+        rows = (double)b * tick / dp;
+        most = (h->min_px * b - 1) / was;               /* any taller and the one before would do */
+    }
+    *px = rows < (double)most ? (int)lround(rows) : (int)most;
+    *band = b;
+    return (double)b * tick / *px;
+}
+
+void heat_zoom(struct heat *h, double dp) {
+    h->dp = heat_snap(h, dp, &h->band, &h->px);
+    h->nb = (h->hb + h->px - 1) / h->px;
+    forget(h);
 }
 
 /* Prices are often exactly on the edge of a row: the bit extra keeps rounding from picking the
  * one before. */
 static double row_at(double top, double dp, double price) { return floor((top - price) / dp + 1e-6); }
 
-/* Ladder slot i changed: so did its row. Past a quarter of the rows, summing them all is
- * as quick. */
+/* Ladder slot i changed: so did its band. Past a quarter of them, summing them all is as quick. */
 static void touch(struct heat *h, int64_t i) {
     if (h->prev < 0) return;
-    int64_t d = h->row_b0 - 1 - i, r = d / h->row_m;
-    if (d < 0 || r >= h->hb || h->is_changed[r]) return;
-    if (h->nchanged >= h->hb / 4) { forget(h); return; }
+    int64_t d = h->b0 - 1 - i, r = d / h->band;
+    if (d < 0 || r >= h->nb || h->is_changed[r]) return;
+    if (h->nchanged >= h->nb / 4) { forget(h); return; }
     h->is_changed[r] = 1;
     h->changed[h->nchanged++] = (int)r;
 }
 
 /* Ladder slots b-m..b-1, 8 sums side by side so it vectorises. Both ways of making a column
  * use this, so they add in the same order and come out the same. */
-static float row_sum(const struct ladder *l, int64_t b, int64_t m) {
+static float band_sum(const struct ladder *l, int64_t b, int64_t m) {
     int64_t a = b - m, e = b < l->n ? b : l->n, i = a < 0 ? 0 : a;
     float acc[8] = { 0 };
     for (; i + 8 <= e; i += 8)
@@ -325,7 +351,7 @@ static float row_sum(const struct ladder *l, int64_t b, int64_t m) {
     return sum;
 }
 
-/* Column k becomes the book as it is now: every row sums the levels in its price range. */
+/* Column k becomes the book as it is now: every band sums the levels in it. */
 static void raster(struct heat *h, int64_t k) {
     int64_t slot = k % h->w;
     float *col = h->cell + slot * h->hb;
@@ -334,35 +360,20 @@ static void raster(struct heat *h, int64_t k) {
     const struct ladder *l = &h->book;
     h->best_px[0][slot] = h->best_px[1][slot] = NAN;
     if (!l->n) {
-        memset(col, 0, (size_t)h->hb * sizeof *col);
+        memset(col, 0, (size_t)h->nb * sizeof *col);
         color(h, slot);
         forget(h);
         return;
     }
-    int64_t m = llround(h->dp / l->tick), prev = h->prev;
-    int whole = m >= 1 && fabs(m * l->tick - h->dp) < l->tick * 1e-6, incremental = 0;
-    if (whole) {
-        /* each row is m whole ticks */
-        int64_t b0 = llround(h->top / l->tick) - l->base;
-        if (prev >= 0 && h->row_m == m && h->row_b0 == b0) {
-            if (prev != slot) memcpy(col, h->cell + prev * h->hb, (size_t)h->hb * sizeof *col);
-            for (int i = 0; i < h->nchanged; i++) col[h->changed[i]] = row_sum(l, b0 - h->changed[i] * m, m);
-            incremental = 1;
-        } else {
-            for (int r = 0; r < h->hb; r++) col[r] = row_sum(l, b0 - r * m, m);
-        }
-        h->row_b0 = b0;
-        h->row_m = m;
-    } else for (int r = 0; r < h->hb; r++) {   /* zoomed in past a tick a row */
-        double hi = h->top - r * h->dp, lo = hi - h->dp;
-        int64_t a = (int64_t)ceil(lo / l->tick - 1e-9) - l->base, b = (int64_t)ceil(hi / l->tick - 1e-9) - l->base;
-        if (a >= b) a = llround((lo + hi) / 2 / l->tick) - l->base, b = a + 1;
-        if (a < 0) a = 0;
-        if (b > l->n) b = l->n;
-        float sum = 0;
-        for (int64_t i = a; i < b; i++) sum += l->size[0][i] + l->size[1][i];
-        col[r] = sum;
+    int64_t b0 = llround(h->top / l->tick) - l->base, m = h->band, prev = h->prev;
+    int incremental = prev >= 0 && h->b0 == b0;
+    if (incremental) {
+        if (prev != slot) memcpy(col, h->cell + prev * h->hb, (size_t)h->nb * sizeof *col);
+        for (int i = 0; i < h->nchanged; i++) col[h->changed[i]] = band_sum(l, b0 - h->changed[i] * m, m);
+    } else {
+        for (int i = 0; i < h->nb; i++) col[i] = band_sum(l, b0 - i * m, m);
     }
+    h->b0 = b0;
     if (l->best[0] >= 0) h->best_px[0][slot] = (l->best[0] + l->base) * l->tick;
     if (l->best[1] < l->n) h->best_px[1][slot] = (l->best[1] + l->base) * l->tick;
     if (!h->bulk) {                             /* a rebuild colours them all at the end */
@@ -370,7 +381,7 @@ static void raster(struct heat *h, int64_t k) {
         else color(h, slot);
     }
     forget(h);
-    if (whole) h->prev = slot;  /* the next column starts from this one */
+    h->prev = slot;             /* the next column starts from this one */
 }
 
 /* The columns before k are done: they get the book as it is. Columns before `from` would
@@ -496,6 +507,10 @@ void heat_cut(struct heat *h, size_t n) {
 
 /* ---- moving through time */
 
+/* A new book this long after the last event: nobody was recording. What the book did in between
+ * isn't known, so those columns stay empty. */
+#define HOLE 1000000000LL
+
 /* Apply events up to column `end`, then make that the newest column. 1 if anything changed. */
 static int apply(struct heat *h, const struct tape *t, size_t n, int64_t end, int64_t from) {
     size_t start = h->cursor;
@@ -503,11 +518,16 @@ static int apply(struct heat *h, const struct tape *t, size_t n, int64_t end, in
     for (; h->cursor < n; h->cursor++) {
         if (h->cursor % CHECKPOINT == 0) checkpoint(h);
         const struct zq_event *e = &t->ev[h->cursor];
+        int a = zq_action(e);
         int64_t clock = e->ts > h->clock ? e->ts : h->clock, k = clock / h->dt;
+        if (a == ZQ_R && clock - h->clock > HOLE && k > h->k && end > h->k) {
+            advance_to(h, h->k + 1, from);
+            ladder_clear(&h->book), forget(h);
+            h->clock = h->k * h->dt;
+        }
         if (k > end) break;
         h->clock = clock;
         advance_to(h, k, from);
-        int a = zq_action(e);
         if (a == ZQ_R) ladder_clear(&h->book), forget(h);
         else if (a == ZQ_A || a == ZQ_M || a == ZQ_C) {
             int64_t i = ladder_set(&h->book, zq_side(e), e->price, a == ZQ_C ? 0 : (float)e->size);
@@ -560,7 +580,7 @@ static void replay(struct heat *h, const struct tape *t, size_t n, int64_t end) 
         int64_t s = k % h->w;
         h->slot_k[s] = INT64_MIN;
         h->best_px[0][s] = h->best_px[1][s] = NAN;
-        memset(h->cell + s * h->hb, 0, (size_t)h->hb * sizeof *h->cell);
+        memset(h->cell + s * h->hb, 0, (size_t)h->nb * sizeof *h->cell);
         for (int r = 0; r < h->hb; r++) memset(h->pix + r * stride + s * 3, 0, 3);
     }
     apply(h, t, n, end, first);
@@ -578,21 +598,21 @@ int heat_goto(struct heat *h, const struct tape *t, size_t n, int64_t end) {
 }
 
 void heat_rebuild(struct heat *h, const struct tape *t, size_t n, int64_t end) {
-    double tick = h->book.tick, was = h->ref_dp > tick ? h->ref_dp : tick, is = h->dp > tick ? h->dp : tick;
-    if (h->ref_dp > 0) h->ref *= (float)(is / was);    /* zoomed: so the scale doesn't jump */
-    h->ref_dp = h->dp;
+    if (h->ref_band) h->ref *= (float)h->band / (float)h->ref_band;     /* zoomed: so the scale doesn't jump */
+    h->ref_band = h->band;
     blank(h);
     h->ndots = 0;           /* their columns may be another size now; replay makes the ones on screen */
     h->bulk = 1;
     replay(h, t, n, end);
     h->bulk = 0;
     float ref = heat_sample_ref(h);             /* the colour scale first, so it's coloured once */
-    if (ref > 0 && fabsf(ref / h->ref - 1) >= 0.3f) h->ref = ref, h->ref_dp = h->dp;
+    if (ref > 0 && fabsf(ref / h->ref - 1) >= 0.3f) h->ref = ref;
     color_all(h);
 }
 
 void heat_center(struct heat *h, double price) {
-    h->top = ceil((price + 0.5 * h->hb * h->dp) / h->book.tick) * h->book.tick;
+    double band = (double)h->band * h->book.tick;       /* bands start at round prices */
+    h->top = ceil((price + 0.5 * h->hb * h->dp) / band) * band;
     h->view = (h->hb - h->h) / 2;
     forget(h);
 }
@@ -618,17 +638,12 @@ int heat_range(const struct heat *h, double *lo, double *hi) {
     return 1;
 }
 
-float heat_level_at(const struct heat *h, int64_t k, int *row, int near, int *side) {
+float heat_level_at(const struct heat *h, int64_t k, int row, int *side) {
     int64_t s = k % h->w;
     if (k < 0 || h->slot_k[s] != k) return 0;
-    float most = 0;
-    int at = *row;
-    for (int r = *row - near < 0 ? 0 : *row - near; r <= *row + near && r < h->hb; r++)
-        if (h->cell[s * h->hb + r] > most) most = h->cell[s * h->hb + r], at = r;
-    double price = h->top - (at + .5) * h->dp, bid = h->best_px[0][s], ask = h->best_px[1][s];
+    double price = h->top - (row + .5) * h->dp, bid = h->best_px[0][s], ask = h->best_px[1][s];
     *side = isnan(bid) || (!isnan(ask) && price > (bid + ask) / 2) ? ZQ_ASK : ZQ_BID;
-    *row = at;
-    return most;
+    return h->cell[s * h->hb + row / h->px];
 }
 
 const struct dot *heat_dot_at(const struct heat *h, int64_t k, int row) {
@@ -652,18 +667,18 @@ float heat_sample_ref(const struct heat *h) {
     size_t n = 0, step = (size_t)h->w * h->h / 8192 + 1;
     for (size_t i = 0; i < (size_t)h->w * h->h && n < 8192; i += step) {
         size_t slot = i / h->h, row = h->view + i % h->h;
-        float v = h->cell[slot * h->hb + row];
+        float v = h->cell[slot * h->hb + row / h->px];
         if (v > 0) sample[n++] = v;
     }
     if (!n) return h->ref;
     qsort(sample, n, sizeof *sample, cmp_float);
-    return sample[n * 995 / 1000];
+    return sample[n * 98 / 100];                /* higher, and one wall far out dims all the rest */
 }
 
 int heat_set_ref(struct heat *h, float ref) {
     if (ref <= 0 || fabsf(ref / h->ref - 1) < 0.3f) return 0;
     h->ref = ref;
-    h->ref_dp = h->dp;
+    h->ref_band = h->band;
     color_all(h);
     h->all_dirty = 1;
     return 1;
@@ -715,16 +730,29 @@ static void dot_column(const struct dot *d, float r, int dx, int Y, int rows, ui
     }
 }
 
-/* The rows of a best bid or ask at px, joined to where it was a column before (NAN: nowhere).
- * Either can be off the picture: the line then runs off its edge. 0: none of it shows. */
-static int line_rows(double top, double dp, int rows, double was, double px, int *r0, int *r1) {
-    if (isnan(px)) return 0;
-    double b = row_at(top, dp, px), a = isnan(was) ? b : row_at(top, dp, was);
-    double lo = fmax(fmin(a, b), 0), hi = fmin(fmax(a, b), rows - 1);
-    if (lo > hi) return 0;
-    *r0 = (int)lo;
-    *r1 = (int)hi;
-    return 1;
+/* The rows best bid and ask are on (NAN: there's none). They're often a tick apart and a row is
+ * more than that: the ask then goes one up, or it would hide the bid. */
+struct best { double row[2]; };
+static struct best best_rows(double top, double dp, double bid, double ask) {
+    struct best b = { { row_at(top, dp, bid), row_at(top, dp, ask) } };
+    if (b.row[1] >= b.row[0]) b.row[1] = b.row[0] - 1;
+    return b;
+}
+
+/* One column of them, joined to the column before, on `rows` rows of `size` byte pixels. Going up
+ * or down the two cover each other: up shows the bid, down the ask, so a rise is green and a drop
+ * is red. *lo..*hi grow to the rows drawn on. */
+static void best_column(uint8_t *col, size_t stride, int size, int rows, struct best was, struct best is, int *lo, int *hi) {
+    for (int i = 0; i < 2; i++) {
+        int s = is.row[0] < was.row[0] ? !i : i;
+        double b = is.row[s], a = isnan(was.row[s]) ? b : was.row[s];
+        double r0 = fmax(fmin(a, b), 0), r1 = fmin(fmax(a, b), rows - 1);      /* off the picture: to its edge */
+        if (isnan(b) || r0 > r1) continue;
+        const uint8_t c[4] = { LINE[s][0], LINE[s][1], LINE[s][2], 255 };
+        for (int r = (int)r0; r <= (int)r1; r++) memcpy(col + r * stride, c, (size_t)size);
+        if (r0 < *lo) *lo = (int)r0;
+        if (r1 > *hi) *hi = (int)r1;
+    }
 }
 
 /* Best bid and ask, and the trades, over column k: its heatmap is in comp already. */
@@ -735,11 +763,9 @@ static void overlay(struct heat *h, int64_t k) {
     if (h->slot_k[slot] == k) {
         int64_t ps = (k - 1) % h->w;
         int prev_ok = k >= 1 && h->slot_k[ps] == k - 1;
-        for (int s = 0; s < 2; s++) {                  /* best bid and ask, joined to the column before */
-            int r0, r1;
-            if (!line_rows(h->top, h->dp, h->hb, prev_ok ? h->best_px[s][ps] : NAN, h->best_px[s][slot], &r0, &r1)) continue;
-            for (int r = r0; r <= r1; r++) memcpy(col + r * stride, LINE[s], 3);
-        }
+        struct best was = best_rows(h->top, h->dp, prev_ok ? h->best_px[0][ps] : NAN, prev_ok ? h->best_px[1][ps] : NAN);
+        int lo = 0, hi = 0;                            /* not needed */
+        best_column(col, stride, 3, h->hb, was, best_rows(h->top, h->dp, h->best_px[0][slot], h->best_px[1][slot]), &lo, &hi);
     }
     int64_t from = k - reach(h);
     size_t lo = 0, hi = h->ndots;                      /* dots are in column order */
@@ -833,30 +859,23 @@ static int covers(const struct marks *m, double t) {
     return m && m->w && t >= (double)(m->k - m->w + 1) * (double)m->dt && t < (double)(m->k + 1) * (double)m->dt;
 }
 
-/* Best bid or ask s in column x. NAN: there's none, or it's not ours to draw. */
-static double best_at(const struct marks *m, const struct marks *but, const struct cam *c, int w, int s, int x) {
+/* Best bid and ask in column x. NAN: there's none, or it's not ours to draw. */
+static struct best best_at(const struct marks *m, const struct marks *but, const struct cam *c, int w, int x) {
     double t = c->right - (w - x - .5) * c->dt;
-    if (!covers(m, t) || covers(but, t)) return NAN;
-    return m->best[s][(int64_t)(t / (double)m->dt) - (m->k - m->w + 1)];
+    if (!covers(m, t) || covers(but, t)) return (struct best){ { NAN, NAN } };
+    int64_t i = (int64_t)(t / (double)m->dt) - (m->k - m->w + 1);
+    return best_rows(c->top, c->dp, m->best[0][i], m->best[1][i]);
 }
 
 void marks_draw(const struct marks *m, const struct marks *but, const struct cam *c, int w, int h, int x0, int tw,
                 uint8_t *px, int *lo, int *hi) {
     if (!m->w) return;
     size_t stride = (size_t)tw * 4;
-    for (int s = 0; s < 2; s++) {
-        const uint8_t line[4] = { LINE[s][0], LINE[s][1], LINE[s][2], 255 };
-        double was = best_at(m, but, c, w, s, x0 - 1);
-        for (int x = 0; x < tw; x++) {
-            double at = best_at(m, but, c, w, s, x0 + x);
-            int r0, r1;
-            if (line_rows(c->top, c->dp, h, was, at, &r0, &r1)) {
-                for (int r = r0; r <= r1; r++) memcpy(px + r * stride + x * 4, line, 4);
-                if (r0 < *lo) *lo = r0;
-                if (r1 > *hi) *hi = r1;
-            }
-            was = at;
-        }
+    struct best was = best_at(m, but, c, w, x0 - 1);
+    for (int x = 0; x < tw; x++) {
+        struct best is = best_at(m, but, c, w, x0 + x);
+        best_column(px + x * 4, stride, 4, h, was, is, lo, hi);
+        was = is;
     }
     /* the dots that reach into it, in the order they came */
     int far = (int)ceilf(m->dot * 4 + 1);

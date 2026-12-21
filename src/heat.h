@@ -47,15 +47,21 @@ struct span { int64_t lo, hi; };
 
 /* A heatmap: one pixel column per dt, one row per dp. Columns are a ring (column k lives in
  * slot k % w), so time moving on only draws the newest one. It keeps 3x the rows shown, so
- * scrolling up and down moves `view` and redraws nothing. */
+ * scrolling up and down moves `view` and redraws nothing.
+ *
+ * Liquidity is summed in bands: a round number of ticks (1, 2, 5, 10, 20, 50...), always a few
+ * rows tall. Zoomed out they cover more, so levels add up to something you can see instead of
+ * each being a line of its own. */
 struct heat {
     int w, h, hb;               /* columns, rows shown, rows kept */
     int64_t dt;                 /* ns per column */
-    double top, dp;             /* price at row 0 of what's kept, price per row */
+    double top, dp;             /* price at row 0 of what's kept, price per row: heat_zoom sets it */
     int view;                   /* the row at the top of the screen */
+    int64_t band;               /* ticks a band covers */
+    int px, min_px, nb;         /* rows a band is tall, the least that can be, bands kept */
     float ref;                  /* this much liquidity is full colour */
-    double ref_dp;              /* the dp ref was taken at: rows twice as tall hold about twice as much */
-    float *cell;                /* liquidity: hb per slot */
+    int64_t ref_band;           /* the band ref was taken at: twice as tall holds about twice as much */
+    float *cell;                /* liquidity: a float per band, hb apart per slot */
     uint8_t *pix;               /* the same, coloured: hb rows of w RGB pixels */
     uint8_t *comp;              /* what's drawn: pix, best bid/ask lines and trades. Same layout */
     float dot;                  /* trade dot size, px */
@@ -63,10 +69,10 @@ struct heat {
     int all_dirty;
     double *best_px[2];         /* best bid / ask per slot, NAN when none */
     int64_t *slot_k;            /* which column each slot holds */
-    /* A column starts as a copy of the one before: only rows whose levels changed get summed
-     * again. prev is that column's slot, -1 when the next one has to sum every row. */
-    int64_t prev, row_b0, row_m; /* and the row layout it was summed with */
-    int *changed;               /* rows changed since, each once */
+    /* A column starts as a copy of the one before: only bands whose levels changed get summed
+     * again. prev is that column's slot, -1 when the next one has to sum every band. */
+    int64_t prev, b0;           /* and the ladder slot its first band ended at */
+    int *changed;               /* bands changed since, each once */
     uint8_t *is_changed;
     int nchanged;
     int bulk;                   /* rebuilding: colour it all at the end, once */
@@ -95,14 +101,18 @@ void heat_rebuild(struct heat *h, const struct tape *t, size_t n, int64_t end);
 size_t heat_trim(struct heat *h, size_t most);
 /* The tape is about to change from event n on. Needs a rebuild. */
 void heat_cut(struct heat *h, size_t n);
+/* The nearest price per row to `dp` that makes a band a whole number of rows, and heat_zoom to
+ * go there. That needs a heat_center after it. */
+double heat_snap(const struct heat *h, double dp, int64_t *band, int *px);
+void heat_zoom(struct heat *h, double dp);
 /* Keep `price` in the middle of what's kept, view in the middle of that. Needs a rebuild. */
 void heat_center(struct heat *h, double price);
 double heat_mid(const struct heat *h);
 /* Lowest bid and highest ask on screen. 0 if there's nothing. */
 int heat_range(const struct heat *h, double *lo, double *hi);
-/* What's at column k: the most liquidity within `near` rows of *row, which moves to it (*side is
- * where the book had it), and the trade drawn there. 0 and NULL when there's nothing. */
-float heat_level_at(const struct heat *h, int64_t k, int *row, int near, int *side);
+/* What's at column k: the liquidity in the band at `row` (*side is where the book had it), and
+ * the trade drawn there. 0 and NULL when there's nothing. */
+float heat_level_at(const struct heat *h, int64_t k, int row, int *side);
 const struct dot *heat_dot_at(const struct heat *h, int64_t k, int row);
 /* New colour scale if it's off by enough to see. 1 if it changed (everything got recoloured). */
 int heat_set_ref(struct heat *h, float ref);
