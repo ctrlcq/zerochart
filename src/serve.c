@@ -12,10 +12,13 @@
 #include <strings.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
 #define MAX_QUEUE (16u << 20)   /* a client this far behind is dropped */
+#define PIECE 2048              /* events of history at a time (64 KB), so live never waits long */
+#define STALLED 30000000000     /* ns. Asked for history but isn't reading it: dropped too */
 
 static int64_t now(clockid_t clock) {
     struct timespec t;
@@ -50,21 +53,7 @@ static void want_out(struct server *s, struct client *c, int on) {
     epoll_ctl(s->epfd, EPOLL_CTL_MOD, c->fd, &e);
 }
 
-/* Straight to the kernel when nothing's queued (the normal case), else onto the queue. */
-static void send_to(struct server *s, struct client *c, const char *p, size_t n) {
-    if (c->dead) return;
-    if (c->out_off == c->out_len) {
-        ssize_t w = send(c->fd, p, n, MSG_NOSIGNAL);
-        if (w == (ssize_t)n) return;
-        if (w < 0) {
-            if (errno != EAGAIN && errno != EWOULDBLOCK) { c->dead = 1; return; }
-            w = 0;
-        }
-        p += w;
-        n -= (size_t)w;
-        c->out_off = c->out_len = 0;
-        want_out(s, c, 1);
-    }
+static void queue(struct server *s, struct client *c, const char *p, size_t n) {
     size_t queued = c->out_len - c->out_off;
     if (queued + n > MAX_QUEUE) {
         c->dead = 1;
@@ -72,7 +61,7 @@ static void send_to(struct server *s, struct client *c, const char *p, size_t n)
         return;
     }
     if (c->out_len + n > c->out_cap) {
-        memmove(c->out, c->out + c->out_off, queued);
+        if (queued) memmove(c->out, c->out + c->out_off, queued);
         c->out_off = 0;
         c->out_len = queued;
         if (queued + n > c->out_cap) {
@@ -88,6 +77,59 @@ static void send_to(struct server *s, struct client *c, const char *p, size_t n)
     c->out_len += n;
 }
 
+/* Straight to the kernel when nothing's queued (the normal case), else onto the queue. */
+static void send_to(struct server *s, struct client *c, const char *p, size_t n) {
+    if (c->dead) return;
+    if (c->out_off == c->out_len) {
+        ssize_t w = send(c->fd, p, n, MSG_NOSIGNAL);
+        if (w == (ssize_t)n) return;
+        if (w < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK) { c->dead = 1; return; }
+            w = 0;
+        }
+        p += w;
+        n -= (size_t)w;
+        c->out_off = c->out_len = 0;
+        want_out(s, c, 1);
+    }
+    queue(s, c, p, n);
+}
+
+static void read_from(struct client *c, struct seg *g, size_t at) {
+    if (c->seg) c->seg->readers--;
+    if (g) g->readers++;
+    c->seg = g;
+    c->at = at;
+}
+
+/* The next piece of history, straight from where it's kept. Getting to the end means having
+ * everything up to seq, so the client is live from the next message on. */
+static void send_past(struct server *s, struct client *c) {
+    struct seg *g = c->seg;
+    size_t k = g->n - c->at < PIECE ? g->n - c->at : PIECE;
+    struct zq_frame h = { ZQ_HISTORY, ZQ_VERSION, 0, (uint32_t)k, s->seq, 0, now(CLOCK_REALTIME) };
+    struct iovec v[2] = { { &h, sizeof h }, { g->ev + c->at, k * sizeof *g->ev } };
+    struct msghdr m = { .msg_iov = v, .msg_iovlen = 2 };
+    ssize_t w = sendmsg(c->fd, &m, MSG_NOSIGNAL);
+    if (w < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK) c->dead = 1;
+        return;
+    }
+    c->moved_at = now(CLOCK_MONOTONIC);
+    c->out_off = c->out_len = 0;
+    size_t took = (size_t)w;
+    for (int i = 0; i < 2; i++) {               /* what the kernel wouldn't take */
+        size_t t = took < v[i].iov_len ? took : v[i].iov_len;
+        if (t < v[i].iov_len) queue(s, c, (char *)v[i].iov_base + t, v[i].iov_len - t);
+        took -= t;
+    }
+    c->at += k;
+    while (c->seg && c->at == c->seg->n) {
+        g = c->seg->next;
+        read_from(c, g, g ? g->skip : 0);
+    }
+}
+
 static void flush(struct server *s, struct client *c) {
     while (c->out_off < c->out_len) {
         ssize_t w = send(c->fd, c->out + c->out_off, c->out_len - c->out_off, MSG_NOSIGNAL);
@@ -96,8 +138,10 @@ static void flush(struct server *s, struct client *c) {
             return;
         }
         c->out_off += (size_t)w;
+        c->moved_at = now(CLOCK_MONOTONIC);
     }
-    want_out(s, c, 0);
+    if (c->seg) send_past(s, c);
+    else want_out(s, c, 0);
 }
 
 static size_t build(struct server *s, int type, uint32_t count, const void *payload, size_t len, int64_t ts_recv) {
@@ -120,17 +164,26 @@ static void send_error(struct server *s, struct client *c, const char *msg) {
     if (n) send_to(s, c, s->frame, n);
 }
 
-static void subscribe(struct server *s, struct client *c) {
+static void subscribe(struct server *s, struct client *c, double history) {
     if (c->subscribed) return;
     c->subscribed = 1;
     size_t len = strlen(s->json), n = build(s, ZQ_SYMBOL, (uint32_t)len, s->json, len, now(CLOCK_REALTIME));
     if (n) send_to(s, c, s->frame, n);
+    if (history > 0 && s->past) {
+        int64_t back = (int64_t)((history < 1e9 ? history : 1e9) * 1e9);
+        read_from(c, past_from(s->past, now(CLOCK_REALTIME) - back), 0);
+        if (c->seg) {
+            c->moved_at = now(CLOCK_MONOTONIC);
+            want_out(s, c, 1);                  /* flush sends it, a piece at a time */
+            return;
+        }
+    }
     const struct zq_event *ev;
     size_t k = s->snapshot(s->ctx, &ev);
     if (k && (n = build(s, ZQ_EVENTS, (uint32_t)k, ev, k * sizeof *ev, now(CLOCK_REALTIME)))) send_to(s, c, s->frame, n);
 }
 
-/* {"op": "sub", "symbols": ["binance:BTCUSDT"]}. Tiny on purpose: two keys, one shape. */
+/* {"op": "sub", "symbols": ["binance:BTCUSDT"], "history": 3600}. Tiny on purpose: one shape. */
 static const char *value_of(const char *p, const char *key) {
     size_t k = strlen(key);
     for (p = strchr(p, '"'); p; p = strchr(p + 1, '"')) {
@@ -145,7 +198,7 @@ static const char *value_of(const char *p, const char *key) {
 }
 
 static void line(struct server *s, struct client *c, char *l) {
-    const char *op = value_of(l, "op"), *sym = value_of(l, "symbols");
+    const char *op = value_of(l, "op"), *sym = value_of(l, "symbols"), *hist = value_of(l, "history");
     int sub = op && !strncmp(op, "\"sub\"", 5), unsub = op && !strncmp(op, "\"unsub\"", 7);
     if ((!sub && !unsub) || !sym || *sym != '[') {
         send_error(s, c, "expected {\"op\": \"sub\" or \"unsub\", \"symbols\": [...]}");
@@ -157,8 +210,8 @@ static void line(struct server *s, struct client *c, char *l) {
         if (!end) break;
         size_t len = (size_t)(end - p - 1);
         if (len == strlen(s->name) && !strncasecmp(p + 1, s->name, len)) {
-            if (sub) subscribe(s, c);
-            else c->subscribed = 0;
+            if (sub) subscribe(s, c, hist ? strtod(hist, NULL) : 0);
+            else c->subscribed = 0, read_from(c, NULL, 0);
         } else {
             char msg[160];
             snprintf(msg, sizeof msg, "unknown symbol: %.*s (this relay has %s)", (int)(len > 64 ? 64 : len), p + 1, s->name);
@@ -215,7 +268,9 @@ static void accept_all(struct server *s) {
 void serve_reap(struct server *s) {
     for (size_t i = 0; i < s->n;) {
         struct client *c = s->c[i];
+        if (c->seg && now(CLOCK_MONOTONIC) - c->moved_at > STALLED) c->dead = 1, s->too_slow++;
         if (!c->dead) { i++; continue; }
+        read_from(c, NULL, 0);
         close(c->fd);           /* also takes it out of epoll */
         free(c->out);
         free(c);
@@ -238,7 +293,7 @@ void serve_events(struct server *s, const struct zq_event *ev, size_t n, int64_t
     if (!s->n) return;
     size_t len = build(s, ZQ_EVENTS, (uint32_t)n, ev, n * sizeof *ev, ts_recv);
     for (size_t i = 0; i < s->n; i++)
-        if (s->c[i]->subscribed) send_to(s, s->c[i], s->frame, len);
+        if (s->c[i]->subscribed && !s->c[i]->seg) send_to(s, s->c[i], s->frame, len);
     s->last_frame = now(CLOCK_MONOTONIC);
 }
 
@@ -247,7 +302,7 @@ void serve_tick(struct server *s, int64_t now_mono) {
     s->last_frame = now_mono;
     size_t len = build(s, ZQ_HEARTBEAT, 0, NULL, 0, now(CLOCK_REALTIME));
     for (size_t i = 0; i < s->n; i++)
-        if (s->c[i]->subscribed) send_to(s, s->c[i], s->frame, len);
+        if (s->c[i]->subscribed && !s->c[i]->seg) send_to(s, s->c[i], s->frame, len);
 }
 
 size_t serve_subscribers(const struct server *s) {

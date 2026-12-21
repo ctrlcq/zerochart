@@ -2,13 +2,18 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <math.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../src/binance.h"
+#include "../src/serve.h"
 
 static int fails;
 #define CHECK(c)                                                          \
@@ -169,9 +174,192 @@ static void test_binance(void) {
     binance_close(&b);
 }
 
+/* A made up market: a relay serving it, and clients that read slowly while it goes on. Every
+ * client has to end up with exactly the events that were sent, wherever its history began. */
+#define LEVELS 3000
+static struct {
+    struct book book;
+    struct server s;
+    struct past past;
+    struct zq_event *all, *snap;            /* everything sent, in order */
+    size_t n, cap, snap_len, snap_cap;
+    int64_t ts;
+} m;
+
+struct reader {
+    int fd, history, bad, live;
+    char *buf;
+    size_t len, done;                       /* bytes received, bytes checked */
+    struct zq_event *got;
+    size_t n, cap;
+    uint64_t seq;
+};
+
+static size_t market_book(void *ctx, const struct zq_event **ev) {
+    m.snap_len = 0;
+    size_t n = book_events(&m.book, m.ts, &m.snap, &m.snap_len, &m.snap_cap);
+    *ev = m.snap;
+    return n;
+}
+
+static void market_send(const struct zq_event *ev, size_t n) {
+    if (m.n + n > m.cap) m.all = realloc(m.all, (m.cap = (m.n + n) * 2) * sizeof *m.all);
+    memcpy(m.all + m.n, ev, n * sizeof *ev);
+    m.n += n;
+    serve_events(&m.s, ev, n, 1);
+    CHECK(!past_add(&m.past, ev, n));
+}
+
+static void market_step(void) {             /* one message, a second later */
+    struct zq_event ev[8];
+    size_t n = 0, want = 1 + (size_t)rand() % 8;
+    m.ts += 1000000000;
+    while (n < want) {
+        int side = rand() % 2, at = 1 + rand() % LEVELS;
+        uint64_t id;
+        double size = rand() % 4 ? 1 + rand() % 50 : 0;
+        int a = book_set(&m.book, side, side ? 10000 + at : 10000 - at, size, &id);
+        if (a >= 0) ev[n++] = zq_ev(m.ts, a, side, side ? 10000 + at : 10000 - at, size, id, ZQ_MORE);
+    }
+    ev[n - 1].bits &= ~ZQ_MORE;
+    market_send(ev, n);
+    if (!past_due(&m.past, m.ts)) return;
+    const struct zq_event *b;
+    size_t k = market_book(NULL, &b);
+    CHECK(!past_cut(&m.past, b, k));
+}
+
+static void market_serve(void) {
+    struct epoll_event ev[16];
+    int n = epoll_wait(m.s.epfd, ev, 16, 0);
+    for (int i = 0; i < n; i++) serve_ready(&m.s, ev[i].data.ptr, ev[i].events);
+    serve_reap(&m.s);
+}
+
+static struct reader reader_open(int port, int history) {
+    struct reader r = { .fd = socket(AF_INET, SOCK_STREAM, 0), .history = history, .buf = malloc(1 << 26) };
+    int small = 4096;                       /* so the relay runs into a full socket all the time */
+    setsockopt(r.fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof small);
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = (in_port_t)port, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    CHECK(!connect(r.fd, (struct sockaddr *)&to, sizeof to));
+    market_serve();                         /* takes the connection */
+    setsockopt(m.s.c[m.s.n - 1]->fd, SOL_SOCKET, SO_SNDBUF, &small, sizeof small);
+    char sub[128];
+    int n = snprintf(sub, sizeof sub, history ? "{\"op\": \"sub\", \"symbols\": [\"x:Y\"], \"history\": %d}\n"
+                                              : "{\"op\": \"sub\", \"symbols\": [\"x:Y\"]}\n", history);
+    CHECK(write(r.fd, sub, (size_t)n) == n);
+    return r;
+}
+
+static void reader_read(struct reader *r) {
+    ssize_t k = recv(r->fd, r->buf + r->len, 1 + (size_t)rand() % 60000, MSG_DONTWAIT);
+    if (k > 0) r->len += (size_t)k;
+    while (r->len - r->done >= 32) {
+        struct zq_frame f;
+        memcpy(&f, r->buf + r->done, 32);
+        size_t need = 32 + zq_payload(&f);
+        if (r->len - r->done < need) return;
+        if (f.type == ZQ_HISTORY || f.type == ZQ_EVENTS) {
+            if (f.type == ZQ_HISTORY) r->bad += r->live || !r->history || f.ts_recv;
+            else r->bad += (r->live || r->history) && f.seq != r->seq + 1, r->live = 1;
+            r->seq = f.seq;
+            if (r->n + f.count > r->cap)
+                r->got = realloc(r->got, (r->cap = (r->n + f.count) * 2) * sizeof *r->got);
+            memcpy(r->got + r->n, r->buf + r->done + 32, f.count * sizeof *r->got);
+            r->n += f.count;
+        } else {
+            r->bad += f.type != ZQ_SYMBOL && f.type != ZQ_HEARTBEAT;
+        }
+        r->done += need;
+    }
+}
+
+/* It started with a full book. After it, was it everything from there to the end? */
+static int complete(const struct reader *r) {
+    size_t book = 0;
+    while (book < r->n && zq_flags(&r->got[book]) & ZQ_SNAPSHOT) book++;
+    size_t rest = r->n - book;
+    return book && zq_action(r->got) == ZQ_R && rest <= m.n && !r->bad &&
+           !memcmp(r->got + book, m.all + m.n - rest, rest * sizeof *m.all);
+}
+
+static void test_history(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    m.ts = ((int64_t)t.tv_sec - 4000) * 1000000000;     /* the first 3700 steps are the past */
+    m.past.keep = 1200000000000;
+    m.s = (struct server){ .name = "x:Y", .json = "{}", .snapshot = market_book, .past = &m.past };
+    CHECK(!serve_open(&m.s, epoll_create1(0), "127.0.0.1", "0"));
+    struct sockaddr_in at;
+    socklen_t al = sizeof at;
+    getsockname(m.s.listen_fd, (struct sockaddr *)&at, &al);
+
+    book_clear(&m.book);
+    uint64_t id;
+    for (int i = 1; i <= LEVELS; i++) book_set(&m.book, ZQ_BID, 10000 - i, i, &id), book_set(&m.book, ZQ_ASK, 10000 + i, i, &id);
+    const struct zq_event *b;
+    size_t k = market_book(NULL, &b);
+    market_send(b, k);
+    for (int i = 0; i < 3700; i++) market_step();
+
+    int pieces = 0;
+    for (struct seg *g = m.past.oldest; g; g = g->next) pieces++;
+    CHECK(pieces == 13 || pieces == 14);                    /* 1200 s in pieces of 100, and the one going */
+
+    struct reader r[4] = { reader_open(at.sin_port, 0), reader_open(at.sin_port, 1000000), reader_open(at.sin_port, 700),
+                           reader_open(at.sin_port, 350) };
+    for (int i = 0; i < 20000; i++) {
+        if (i < 6000 && i % 5 == 0) market_step();          /* goes on while they're still getting history */
+        if (i == 3000) {                                    /* Binance lost and back: a new book, its own R */
+            k = market_book(NULL, &b);
+            market_send(b, k);
+        }
+        market_serve();
+        for (int c = 0; c < 4; c++) if (rand() % 4 == 0) reader_read(&r[c]);
+    }
+    for (int c = 0; c < 4; c++) {
+        CHECK(!r[c].bad && r[c].seq == m.s.seq);
+        CHECK(complete(&r[c]));
+    }
+    CHECK(r[1].n > r[2].n && r[2].n > r[3].n && r[3].n > r[0].n);
+    CHECK(serve_subscribers(&m.s) == 4 && !m.s.too_slow);
+
+    /* one so slow that what it's reading is long past an hour old: it can't be freed yet */
+    struct reader slow = reader_open(at.sin_port, 1000000);
+    for (int i = 0; i < 20; i++) market_serve(), reader_read(&slow);
+    CHECK(slow.n && !slow.live);
+    for (int i = 0; i < 3000; i++) market_step(), market_serve();
+    for (int i = 0; i < 20000; i++) market_serve(), reader_read(&slow);
+    CHECK(slow.seq == m.s.seq && complete(&slow));
+    close(slow.fd);
+    free(slow.buf);
+    free(slow.got);
+
+    /* one that leaves in the middle of it: nothing may stay pinned */
+    struct reader gone = reader_open(at.sin_port, 1000000);
+    for (int i = 0; i < 50; i++) market_serve(), reader_read(&gone);
+    close(gone.fd);
+    for (int i = 0; i < 50; i++) market_serve();
+    int readers = 0;
+    for (struct seg *g = m.past.oldest; g; g = g->next) readers += g->readers;
+    CHECK(!readers);
+
+    for (int c = 0; c < 4; c++) close(r[c].fd), free(r[c].buf), free(r[c].got);
+    free(gone.buf);
+    free(gone.got);
+    int ep = m.s.epfd;
+    serve_close(&m.s);
+    close(ep);
+    past_free(&m.past);
+    book_free(&m.book);
+    free(m.all);
+    free(m.snap);
+}
+
 int main(void) {
     struct { const char *name; void (*fn)(void); } tests[] = {
-        { "decimal", test_decimal }, { "book", test_book }, { "file", test_file }, { "binance", test_binance },
+        { "decimal", test_decimal }, { "book", test_book },       { "file", test_file },
+        { "binance", test_binance }, { "history", test_history },
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = fails;

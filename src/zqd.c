@@ -175,6 +175,7 @@ static void check_book(const struct binance *b, const struct rest_book *rb) {
 static struct {
     struct binance b;
     struct server srv;
+    struct past past;
     int epfd, connected, backoff, check_every, checking;
     int64_t reconnect_at, last_check, last_flush, last_report, blocked_until;
     struct rest_book rb;
@@ -215,6 +216,15 @@ static void feed_lost(void) {
     if (!stop) fprintf(stderr, "zqd: disconnected, reconnecting\n");
 }
 
+/* Reading history starts at a full book, so it gets a new one every few minutes. */
+static int keep_past(void) {
+    if (past_add(&z.past, z.b.ev, z.b.nev)) return -1;
+    if (z.b.kind != MSG_DEPTH || !past_due(&z.past, z.b.last_ts)) return 0;
+    const struct zq_event *ev = NULL;
+    size_t n = snapshot(NULL, &ev);
+    return past_cut(&z.past, ev, n);
+}
+
 static void on_message(const char *m, size_t n) {
     int64_t t0 = now(CLOCK_MONOTONIC), recv = now(CLOCK_REALTIME);
     int was_live = z.b.state == LIVE;           /* otherwise it waited on the REST snapshot */
@@ -222,6 +232,11 @@ static void on_message(const char *m, size_t n) {
     int64_t t1 = now(CLOCK_MONOTONIC);
     serve_events(&z.srv, z.b.ev, z.b.nev, recv);    /* clients first, the disk can wait */
     int64_t t2 = now(CLOCK_MONOTONIC);
+    if (keep_past()) {
+        fprintf(stderr, "zqd: out of memory for history\n");
+        stop = 1;
+        return;
+    }
 
     z.backoff = 1;
     z.msgs++;
@@ -283,10 +298,11 @@ static void report(int64_t t) {
 
 static void usage(FILE *f) {
     fprintf(f,
-            "usage: zqd [-o dir] [-l addr] [-p port] [-s] [-c seconds] [-t seconds] [symbol]\n"
+            "usage: zqd [-o dir] [-l addr] [-p port] [-H seconds] [-s] [-c seconds] [-t seconds] [symbol]\n"
             "  -o dir      where to record .zq files (default: .)\n"
             "  -l addr     address to serve on (default: 127.0.0.1, this machine only)\n"
             "  -p port     port to serve on (default: " ZQ_PORT ")\n"
+            "  -H seconds  history to keep in memory for clients (default: 3600, 0 for none)\n"
             "  -s          spin instead of sleeping between messages: lower latency, one core at 100%%\n"
             "  -c seconds  check the book against Binance's every so often\n"
             "  -t seconds  stop after this long\n"
@@ -297,11 +313,13 @@ int main(int argc, char **argv) {
     int run_for = 0, spin = 0, opt;
     const char *addr = "127.0.0.1", *port = ZQ_PORT;
     rec.dir = ".";
-    while ((opt = getopt(argc, argv, "o:l:p:sc:t:hv")) != -1) {
+    z.past.keep = 3600 * SEC;
+    while ((opt = getopt(argc, argv, "o:l:p:H:sc:t:hv")) != -1) {
         switch (opt) {
         case 'o': rec.dir = optarg; break;
         case 'l': addr = optarg; break;
         case 'p': port = optarg; break;
+        case 'H': z.past.keep = atoi(optarg) * SEC; break;
         case 's': spin = 1; break;
         case 'c': z.check_every = atoi(optarg); break;
         case 't': run_for = atoi(optarg); break;
@@ -344,6 +362,7 @@ int main(int argc, char **argv) {
     z.srv.name = z.name;
     z.srv.json = json;
     z.srv.snapshot = snapshot;
+    z.srv.past = &z.past;
     if (serve_open(&z.srv, z.epfd, addr, port)) {
         fprintf(stderr, "zqd: can't serve on %s port %s: %s\n", addr, port, strerror(errno));
         return 1;
@@ -360,14 +379,15 @@ int main(int argc, char **argv) {
 
         struct epoll_event evs[64];
         int n = epoll_wait(z.epfd, evs, 64, spin ? 0 : 100);
-        for (int i = 0; i < n && !stop; i++) {
+        for (int i = 0; i < n; i++)             /* the market first, history can wait */
             if (evs[i].data.ptr == &feed_tag) on_feed();
-            else serve_ready(&z.srv, evs[i].data.ptr, evs[i].events);
-        }
+        for (int i = 0; i < n && !stop; i++)
+            if (evs[i].data.ptr != &feed_tag) serve_ready(&z.srv, evs[i].data.ptr, evs[i].events);
         serve_reap(&z.srv);
     }
     if (z.connected) binance_close(&z.b);
     serve_close(&z.srv);
+    past_free(&z.past);
     rest_book_free(&z.rb);
     zq_close(&rec.f);
     free(z.snap);

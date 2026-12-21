@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "past.h"
 #include "zq.h"
 
 struct client {
@@ -10,6 +11,9 @@ struct client {
     size_t in_len;
     char *out;                  /* what the kernel wouldn't take yet: out[off..len) */
     size_t out_off, out_len, out_cap;
+    struct seg *seg;            /* getting history: seg->ev[at] is next. NULL: live */
+    size_t at;
+    int64_t moved_at;           /* when it last took some of it */
 };
 
 struct server {
@@ -25,6 +29,7 @@ struct server {
      * (then they get it with the next R). */
     size_t (*snapshot)(void *ctx, const struct zq_event **ev);
     void *ctx;
+    const struct past *past;    /* NULL: no history */
     uint64_t clients_total, too_slow;
 };
 
@@ -32,7 +37,8 @@ int serve_open(struct server *s, int epfd, const char *addr, const char *port);
 void serve_close(struct server *s);
 /* Something happened on one of our fds. tag is the epoll data pointer. */
 void serve_ready(struct server *s, void *tag, uint32_t events);
-/* Send events from one exchange message to every subscriber. */
+/* Send events from one exchange message to every subscriber. Whoever is still getting history
+ * finds them there instead: past_add them before the next serve_ready. */
 void serve_events(struct server *s, const struct zq_event *ev, size_t n, int64_t ts_recv);
 /* Heartbeats. Call at least once a second. */
 void serve_tick(struct server *s, int64_t now_mono);

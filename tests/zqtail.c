@@ -41,7 +41,7 @@ static double pct(const struct hist *h, double p) {
     return 0;
 }
 
-static int dial(const char *host, const char *port, const char *symbol) {
+static int dial(const char *host, const char *port, const char *symbol, int history) {
     struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM }, *res;
     if (getaddrinfo(host, port, &hints, &res)) return -1;
     int fd = -1;
@@ -53,8 +53,9 @@ static int dial(const char *host, const char *port, const char *symbol) {
     if (fd < 0) return -1;
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    char sub[160];
-    int n = snprintf(sub, sizeof sub, "{\"op\": \"sub\", \"symbols\": [\"%s\"]}\n", symbol);
+    char sub[160], more[32] = "";
+    if (history) snprintf(more, sizeof more, ", \"history\": %d", history);
+    int n = snprintf(sub, sizeof sub, "{\"op\": \"sub\", \"symbols\": [\"%s\"]%s}\n", symbol, more);
     if (write(fd, sub, n) != n) { close(fd); return -1; }
     return fd;
 }
@@ -170,16 +171,17 @@ static int same_book(struct view *v, const struct zq_event *e, size_t n) {
 
 int main(int argc, char **argv) {
     const char *host = "127.0.0.1", *port = ZQ_PORT, *out = NULL;
-    int seconds = 0, quiet = 0, opt;
-    while ((opt = getopt(argc, argv, "h:p:t:w:q")) != -1) {
+    int seconds = 0, history = 0, quiet = 0, opt;
+    while ((opt = getopt(argc, argv, "h:p:H:t:w:q")) != -1) {
         switch (opt) {
         case 'h': host = optarg; break;
         case 'p': port = optarg; break;
+        case 'H': history = atoi(optarg); break;
         case 't': seconds = atoi(optarg); break;
         case 'w': out = optarg; break;
         case 'q': quiet = 1; break;
         default:
-            fprintf(stderr, "usage: zqtail [-h host] [-p port] [-t seconds] [-w file.zq] [-q] [binance:BTCUSDT]\n");
+            fprintf(stderr, "usage: zqtail [-h host] [-p port] [-H history seconds] [-t seconds] [-w file.zq] [-q] [binance:BTCUSDT]\n");
             return 2;
         }
     }
@@ -189,14 +191,15 @@ int main(int argc, char **argv) {
     sigaction(SIGALRM, &sa, NULL);
     if (seconds) alarm(seconds);
 
-    int fd = dial(host, port, symbol);
+    int64_t first_ts = 0, last_ts = 0;
+    int fd = dial(host, port, symbol, history);
     if (fd < 0) { fprintf(stderr, "zqtail: can't connect to %s port %s\n", host, port); return 1; }
 
     static struct hist relay, wire;
     static struct view v;
     struct frame f = { 0 };
     struct zq_file file = { 0 };
-    uint64_t frames = 0, events = 0, beats = 0, gaps = 0, last = 0, errors = 0;
+    uint64_t frames = 0, events = 0, old = 0, beats = 0, gaps = 0, last = 0, errors = 0;
     int synced = 0;
     int64_t last_print = now();
 
@@ -219,6 +222,19 @@ int main(int argc, char **argv) {
             break;
         case ZQ_HEARTBEAT: beats++; break;
         case ZQ_ERROR: fprintf(stderr, "zqtail: relay says: %.*s\n", (int)f.h.count, f.p); errors++; break;
+        case ZQ_HISTORY: {                              /* a full book, then what happened since, then live */
+            const struct zq_event *e = (const struct zq_event *)f.p;
+            if (events > old || !history || f.h.ts_recv || (!old && zq_action(e) != ZQ_R)) errors++;
+            if (!old) first_ts = e->ts;
+            synced = 1;
+            last = f.h.seq;
+            old += f.h.count;
+            events += f.h.count;
+            last_ts = e[f.h.count - 1].ts;
+            apply(&v, e, f.h.count);
+            if (file.f) zq_write(&file, e, f.h.count);
+            break;
+        }
         case ZQ_EVENTS: {
             const struct zq_event *e = (const struct zq_event *)f.p;
             if (!synced) {
@@ -251,7 +267,7 @@ int main(int argc, char **argv) {
     /* A second subscription gets a snapshot at the relay's current seq. Catch the stream up
      * to exactly that seq, then both should be the same book. */
     int ok = synced;
-    int fd2 = synced ? dial(host, port, symbol) : -1;
+    int fd2 = synced ? dial(host, port, symbol, 0) : -1;
     struct frame g = { 0 };
     stop = 0;
     alarm(10);
@@ -269,6 +285,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "zqtail: couldn't get a second snapshot\n");
     }
 
+    if (history) {
+        printf("zqtail: history: %.0f s, %llu events, %.1f MB\n", (double)(last_ts - first_ts) / 1e9,
+               (unsigned long long)old, (double)old * 32 / 1e6);
+        if (!old) ok = 0;
+    }
     printf("zqtail: %llu frames, %llu events, %llu heartbeats | seq gaps %llu, ids broken %llu, crossed %llu (sampled), "
            "errors %llu\n",
            (unsigned long long)frames, (unsigned long long)events, (unsigned long long)beats, (unsigned long long)gaps,

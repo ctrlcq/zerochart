@@ -5,7 +5,7 @@ DEBUG    = -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
 LIBS     = -lssl -lcrypto -lm
 PREFIX  ?= /usr/local
 
-LIB = src/binance.c src/book.c src/net.c src/serve.c src/zq.c
+LIB = src/binance.c src/book.c src/net.c src/past.c src/serve.c src/zq.c
 HDR = $(wildcard src/*.h)
 
 ZC  = src/zc.c src/heat.c src/term.c src/zq.c
@@ -38,6 +38,10 @@ tests/zqcheck: tests/zqcheck.c src/zq.c src/book.c $(HDR)
 tests/heatcheck: tests/heatcheck.c src/heat.c src/zq.c $(HDR)
 	$(CC) $(CPPFLAGS) $(DEBUG) $(WARN) $(LDFLAGS) -o $@ tests/heatcheck.c src/heat.c src/zq.c -lm
 
+# Serves a recording as if it were live, history included.
+tests/zqplay: tests/zqplay.c $(LIB) $(HDR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(LDFLAGS) -o $@ tests/zqplay.c $(LIB) $(LIBS)
+
 tests/bench: tests/bench.c $(LIB) $(HDR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(LDFLAGS) -o $@ tests/bench.c $(LIB) $(LIBS)
 
@@ -52,6 +56,6 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/zqd $(DESTDIR)$(PREFIX)/bin/zc
 
 clean:
-	rm -rf zqd zqd-debug zc zc-debug tests/zqtail tests/unit tests/zqcheck tests/heatcheck tests/bench tests/out
+	rm -rf zqd zqd-debug zc zc-debug tests/zqtail tests/unit tests/zqcheck tests/heatcheck tests/zqplay tests/bench tests/out
 
 .PHONY: all test install uninstall clean
