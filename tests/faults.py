@@ -222,14 +222,16 @@ class Case:
         self.m, self.port = Binance(), free_port()
         self.notes = []
 
-    async def begin(self):
+    async def begin(self, args=(), files=()):
         os.makedirs(self.dir, exist_ok=True)
         for f in os.listdir(self.dir):
             os.unlink(f"{self.dir}/{f}")
+        for f in files:
+            open(f"{self.dir}/{f}", "w").close()
         await self.m.start()
         env = dict(os.environ, FAKE_PORT=str(self.m.port), SSL_CERT_FILE=CERT)
         self.log = open(f"{self.dir}/log", "w")
-        self.p = await asyncio.create_subprocess_exec(f"{HERE}/zqd-fake", "-o", self.dir, "-p", str(self.port), "BTCUSDT",
+        self.p = await asyncio.create_subprocess_exec(f"{HERE}/zqd-fake", "-o", self.dir, "-p", str(self.port), *args, "BTCUSDT",
                                                       env=env, stderr=self.log, restore_signals=False)
         self.c = Client(self.port)
         self.t = asyncio.create_task(self.c.run())
@@ -470,6 +472,29 @@ async def midnight(c):
     if len(files) != 2 or any(f.endswith(".2.zq") for f in files):
         raise Failed(f"files: {files}")
 
+def ago(days):
+    return time.strftime("%Y-%m-%d", time.gmtime(time.time() - days * 86400))
+
+OLD = [f"BTCUSDT-{ago(3)}.zq", f"BTCUSDT-{ago(3)}.12.zq", "BTCUSDT-2020-02-29.zq"]
+NEXT = [f"BTCUSDT-{ago(2)}.zq", f"BTCUSDT-{ago(2)}.2.zq"]
+KEPT = [f"BTCUSDT-{ago(1)}.zq", f"ETHUSDT-{ago(9)}.zq", f"BTCUSDT-{ago(9)}.1.zq", f"BTCUSDT-{ago(9)}.zq.bak",
+        f"BTCUSDT-{ago(9)}.100.zq", f"BTCUSDT-{ago(9)}", "BTCUSDT-2020-02-30.zq", "BTCUSDT.zq", "notes.txt"]
+
+async def old_days(c):
+    """-k 2 deletes what's older, when it starts and at midnight, and nothing that isn't zqd's."""
+    left = lambda: {f for f in os.listdir(c.dir) if f in OLD + NEXT + KEPT}
+    await c.until(lambda: left() == set(NEXT + KEPT), 3, "wrong files at the start")
+    day = 86400000
+    c.m.shift = day - int(time.time() * 1000) % day - 1000
+    await c.until(lambda: not left() & set(NEXT), 4, "nothing deleted at midnight")
+    await asyncio.sleep(0.3)
+    if left() != set(KEPT):
+        raise Failed(f"deleted too much: {set(KEPT) - left()}")
+    for f in KEPT:
+        os.unlink(f"{c.dir}/{f}")
+
+SETUP = {old_days: (["-k", "2"], OLD + NEXT + KEPT)}        # zqd's arguments, files that are there before it
+
 async def full_disk(c):
     """It can't write anymore: clients shouldn't notice. Once it can, it goes on in a new file."""
     resource.prlimit(c.p.pid, resource.RLIMIT_FSIZE, (70000, resource.RLIM_INFINITY))
@@ -489,13 +514,13 @@ async def ctrl_c(c):
 
 
 FAULTS = [closed, reset, last_ping, goodbye, cut_off, silent, quiet, quiet_start, lost, refused, swallowed, closes, no_answer, no_upgrade, too_many,
-          half_a_book, garbage, old_book, frozen, midnight, full_disk, ctrl_c]
+          half_a_book, garbage, old_book, frozen, midnight, old_days, full_disk, ctrl_c]
 
 
 async def run(fault):
     c = Case(fault.__name__.replace("_", " "))
     try:
-        await c.begin()
+        await c.begin(*SETUP.get(fault, ()))
         await c.right()
         await fault(c)
         if fault is not ctrl_c:

@@ -1724,6 +1724,7 @@ static void usage(FILE *f) {
                "  -a s    start this many seconds in (default: the start, or the end for -P)\n"
                "  -d ms   time per column (default 100)\n"
                "  -r x    replay speed (default 1)\n"
+               "  -h, -V  on their own: this help, the version\n"
                "keys:  q quit, arrows pan (hold to keep going), + - time zoom, [ ] price zoom,\n"
                "       f back to now and fit the price, c shift+c more/less contrast,\n"
                "       d the ladder (DOM) on/off,\n"
@@ -1738,7 +1739,8 @@ int main(int argc, char **argv) {
     z.host = "127.0.0.1";
     z.port = ZQ_PORT;
     z.fd = -1;
-    while ((opt = getopt(argc, argv, "h:p:P:g:a:d:r:v")) != -1) {
+    if (argc == 2 && !strcmp(argv[1], "-h")) { usage(stdout); return 0; }      /* no host: they want help */
+    while ((opt = getopt(argc, argv, "h:p:P:g:a:d:r:vV")) != -1) {
         switch (opt) {
         case 'h': z.host = optarg; break;
         case 'p': z.port = optarg; break;
@@ -1747,7 +1749,7 @@ int main(int argc, char **argv) {
         case 'a': at = atof(optarg); break;
         case 'd': z.dt = (int64_t)(atof(optarg) * MS); break;
         case 'r': z.speed = atof(optarg); break;
-        case 'v': puts("zc " VERSION); return 0;
+        case 'v': case 'V': puts("zc " VERSION); return 0;
         default: usage(stderr); return 2;
         }
     }

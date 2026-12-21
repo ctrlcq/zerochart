@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <math.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,7 +78,8 @@ static struct {
     const char *dir, *symbol, *json;
     struct zq_file f;
     int64_t day, retry_at;
-    int off;                    /* the disk's full or broken: still serving, not recording */
+    int64_t keep;               /* days, 0 for all of them */
+    int off;                   /* the disk's full or broken: still serving, not recording */
 } rec;
 
 #define PER_DAY 100             /* files: one more every start */
@@ -104,6 +107,34 @@ static int rec_open(int64_t day) {
         if (errno != EEXIST) break;
     }
     return -1;
+}
+
+/* Deletes this coin's days from before -k. Only names rec_path would give: the rest isn't ours. */
+static void *clean(void *today) {
+    int64_t first = (int64_t)(intptr_t)today - rec.keep;
+    size_t len = strlen(rec.symbol);
+    DIR *d = opendir(rec.dir);
+    for (struct dirent *e; d && (e = readdir(d));) {
+        char path[4096];
+        struct tm tm = { 0 };
+        int n = 1;
+        if (strncmp(e->d_name, rec.symbol, len) ||
+            sscanf(e->d_name + len, "-%4d-%2d-%2d.%2d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &n) < 3) continue;
+        tm.tm_year -= 1900;
+        tm.tm_mon--;
+        int64_t day = timegm(&tm) / 86400;
+        if (day >= first || rec_path(path, sizeof path, day, n) || strcmp(path + strlen(rec.dir) + 1, e->d_name)) continue;
+        if (unlink(path)) fprintf(stderr, "zqd: can't delete %s: %s\n", path, strerror(errno));
+        else fprintf(stderr, "zqd: deleted %s\n", path);
+    }
+    if (d) closedir(d);
+    return NULL;
+}
+
+/* In a thread: a big file takes 50 ms, and the market doesn't wait. */
+static void rec_clean(int64_t today) {
+    pthread_t t;
+    if (rec.keep && !pthread_create(&t, NULL, clean, (void *)(intptr_t)today)) pthread_detach(t);
 }
 
 /* Recording never takes the last bit of the disk: other programs break without it. */
@@ -136,6 +167,7 @@ static int rec_write(struct binance *b, int64_t t) {
         return zq_write(&rec.f, b->ev, b->nev), 0;
     if (rec.f.f) zq_close(&rec.f);
     if (t < rec.retry_at) return 0;
+    rec_clean(day);                     /* first: it can make the room */
     if (!rec_room()) return rec_stop(t, "the disk is almost full"), 0;
     if (rec_open(day)) return rec_stop(t, strerror(errno)), rec.day ? 0 : -1;
     rec.off = 0;
@@ -400,14 +432,16 @@ static void report(int64_t t) {
 
 static void usage(FILE *f) {
     fprintf(f,
-            "usage: zqd [-o dir] [-l addr] [-p port] [-H seconds] [-s] [-c seconds] [-t seconds] [symbol]\n"
+            "usage: zqd [-o dir] [-k days] [-l addr] [-p port] [-H seconds] [-s] [-c seconds] [-t seconds] [symbol]\n"
             "  -o dir      where to record .zq files (default: ~/.local/share/zerochart)\n"
+            "  -k days     delete this symbol's recordings once they're older (default: keep them all)\n"
             "  -l addr     address to serve on (default: 127.0.0.1, this machine only)\n"
             "  -p port     port to serve on (default: " ZQ_PORT ")\n"
             "  -H seconds  history to keep in memory for clients (default: 3600, 0 for none)\n"
             "  -s          spin instead of sleeping between messages: lower latency, one core at 100%%\n"
             "  -c seconds  check the book against Binance's every so often\n"
             "  -t seconds  stop after this long\n"
+            "  -h, -V      this help, the version\n"
             "  symbol      a Binance spot symbol (default: BTCUSDT)\n");
 }
 
@@ -421,16 +455,21 @@ int main(int argc, char **argv) {
     rec.dir = dir;
     z.report_every = isatty(2) ? 10 * SEC : 3600 * SEC;     /* a log doesn't need it that often */
     z.past.keep = 3600 * SEC;
-    while ((opt = getopt(argc, argv, "o:l:p:H:sc:t:hv")) != -1) {
+    while ((opt = getopt(argc, argv, "o:k:l:p:H:sc:t:hvV")) != -1) {
+        char *end;
         switch (opt) {
         case 'o': rec.dir = optarg; break;
+        case 'k':                               /* it deletes, so no guessing what was meant */
+            rec.keep = strtol(optarg, &end, 10);
+            if (*end || rec.keep < 1) { fprintf(stderr, "zqd: -k takes a number of days, at least 1\n"); return 2; }
+            break;
         case 'l': addr = optarg; break;
         case 'p': port = optarg; break;
         case 'H': z.past.keep = atoi(optarg) * SEC; break;
         case 's': spin = 1; break;
         case 'c': z.check_every = atoi(optarg); break;
         case 't': run_for = atoi(optarg); break;
-        case 'v': puts("zqd " VERSION); return 0;
+        case 'v': case 'V': puts("zqd " VERSION); return 0;
         case 'h': usage(stdout); return 0;
         default: usage(stderr); return 2;
         }
