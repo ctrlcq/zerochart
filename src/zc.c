@@ -21,6 +21,7 @@
 
 #define VERSION "0.0.3"
 #define MS 1000000LL
+#define FRAME (4 * MS)                          /* 250 a second: enough for a 240 Hz screen */
 
 static volatile sig_atomic_t resized = 1, quit;
 static void on_winch(int s) { resized = 1; }
@@ -36,21 +37,20 @@ static int64_t now(clockid_t c) {
 
 static const uint8_t AXIS_BG[3] = { 13, 15, 20 }, AXIS_FG[3] = { 125, 133, 145 }, MID_BG[3] = { 205, 212, 218 },
                      MID_FG[3] = { 13, 15, 20 }, CUR_BG[3] = { 62, 70, 86 }, CUR_FG[3] = { 225, 230, 235 },
-                     CROSS[3] = { 84, 93, 110 };
+                     CROSS[3] = { 84, 93, 110 }, TIP_BG[3] = { 24, 28, 37 }, TIP_FG[3] = { 160, 168, 180 };
 
 static void text(uint8_t *px, int cw, int ch, int x, int y, const char *s, const uint8_t *c, const struct font *f) {
     for (; *s; s++, x += f->w) {
         const char *g = strchr(FONT_CHARS, *s);
         if (!g) continue;
         const char *a = f->g[g - FONT_CHARS];
-        for (int r = 0; r < f->h; r++)
-            for (int q = 0; q < f->w; q++) {
-                int v = a[r * f->w + q], X = x + q, Y = y + r;
-                v = v <= '9' ? v - '0' : v - 'a' + 10;              /* coverage, 0 to 15 */
-                if (!v || X < 0 || Y < 0 || X >= cw || Y >= ch) continue;
-                uint8_t *p = px + ((size_t)Y * cw + X) * 3;
-                for (int i = 0; i < 3; i++) p[i] = (uint8_t)(p[i] + (c[i] - p[i]) * v / 15);
-            }
+        for (int j = 0; a[j]; j++) {
+            int v = a[j] <= '9' ? a[j] - '0' : a[j] - 'a' + 10;     /* coverage, 0 to 15 */
+            int X = x + j % f->w, Y = y - f->up + j / f->w;
+            if (!v || X < 0 || Y < 0 || X >= cw || Y >= ch) continue;
+            uint8_t *p = px + ((size_t)Y * cw + X) * 3;
+            for (int i = 0; i < 3; i++) p[i] = (uint8_t)(p[i] + (c[i] - p[i]) * v / 15);
+        }
     }
 }
 
@@ -103,12 +103,12 @@ static void mid_label(uint8_t *px, int cw, int ch, int x0, int y, const char *s,
 }
 
 /* The heatmap's rows on screen, from its ring of columns: two copies a row. */
-static void paint(uint8_t *px, int cw, const struct heat *h) {
+static void paint(uint8_t *px, int cw, const struct heat *h, const uint8_t *from) {
     int w = h->w;
     size_t s0 = (size_t)((h->k + 1) % w), right = (size_t)w - s0;
     for (int y = 0; y < h->h; y++) {
         uint8_t *dst = px + (size_t)y * cw * 3;
-        const uint8_t *src = h->comp + (size_t)(h->view + y) * w * 3;
+        const uint8_t *src = from + (size_t)(h->view + y) * w * 3;
         memcpy(dst, src + s0 * 3, right * 3);
         memcpy(dst + right * 3, src, s0 * 3);
     }
@@ -173,6 +173,7 @@ static struct {
     int64_t dt;                 /* -d */
     int precision;
     char name[64], note[128], bar[1024], stats[512];
+    int help, help_on;          /* the window with the keys: wanted, and on screen */
     int64_t ref_at, drawn_at, stats_at;
     struct win draw_w, screen_w, exch_w;
 
@@ -408,9 +409,10 @@ static void trim(void) {
  * the columns that changed and moves the strips; scrolling up and down only moves them. */
 
 #define SW 64
-enum { IMG_AXIS = 2, IMG_MID, IMG_GLIDE, IMG_GLIDE_AXIS, IMG_ACROSS, IMG_DOWN, IMG_CUR, IMG_STRIP = 100 };
-/* This far down, images are under text that has a background: the box by the mouse is text. */
-enum { Z_CHART = INT32_MIN / 2 - 10, Z_GLIDE, Z_CROSS, Z_MID, Z_CUR };
+#define TILES 60                                /* at most: 128 columns each, more on a huge screen */
+enum { IMG_AXIS = 2, IMG_MID, IMG_GLIDE, IMG_GLIDE_AXIS, IMG_ACROSS, IMG_DOWN, IMG_TIP, IMG_CUR, IMG_TILE = 40, IMG_STRIP = 100 };
+/* This far down, images are under text that has a background: the window with the keys is text. */
+enum { Z_CHART = INT32_MIN / 2 - 10, Z_GLIDE, Z_MARKS, Z_CROSS, Z_MID, Z_CUR, Z_TIP };
 
 static struct {
     int strips, split;          /* how many; the one the ring's seam cuts in two */
@@ -420,12 +422,11 @@ static struct {
     double axis_top, axis_dp;
     char mid[32], cur[32];
     uint8_t *axis, *box;
-    int stale;                  /* the strips changed while a glide covered them */
+    int next;                   /* strips from here on are out of date: they get sent while a glide covers them */
+    char tile[TILES];           /* which ones kitty has */
     int gliding, lines, mx, my, cur_y;  /* what kitty has: the glide, the cross and where it is */
+    struct { int n, x, y; char s[4][48]; } tip;     /* the box by the mouse: n lines */
 } g;
-
-/* What's on screen: the price at the top, the time at the right edge, and what a pixel is. */
-struct cam { double top, dp, right, dt; };
 
 static struct cam cam_heat(void) {
     return (struct cam){ z.h.top - z.h.view * z.h.dp, z.h.dp, (double)(z.h.k + 1) * (double)z.h.dt, (double)z.h.dt };
@@ -433,28 +434,37 @@ static struct cam cam_heat(void) {
 
 /* Zooming glides: kitty stretches one picture, so a frame of it costs next to nothing, while
  * the camera moves to where the heatmap already is. Zooming in that's the old picture, zooming
- * out the new one: whichever has everything that shows on the way. */
+ * out the new one: whichever has everything that shows on the way. It's only the heatmap: the
+ * best bid/ask and the trades go on top at their real size, every frame. */
 #define GLIDE (140 * MS)
 
 static struct {
     int on, fresh;              /* fresh: kitty doesn't have the picture yet */
     int64_t t0;
     struct cam from, at, pic;   /* where it started, where it is, and what the picture shows */
-    uint8_t *px, *axis;
+    struct marks was, is;       /* from before it: for the time that's not in the heatmap any more */
+    uint8_t *px, *axis, *tile;
 } glide;
 
 static struct { double top, dp; int64_t dt; int view; struct cam cam; } seen;   /* the last frame drawn */
 
 static struct cam cam(void) { return glide.on ? glide.at : cam_heat(); }
 
+static void tiles_forget(void) {
+    for (int j = 0; j < TILES; j++)
+        if (g.tile[j]) term_forget(&z.t, IMG_TILE + j), g.tile[j] = 0;
+}
+
 static void gfx_forget_all(void) {
     for (int j = 0; j < g.strips; j++) term_forget(&z.t, IMG_STRIP + j);
     for (unsigned id = IMG_AXIS; id <= IMG_CUR; id++) term_forget(&z.t, id);
+    tiles_forget();
     g.strips = 0;
     g.split = -1;
     g.gliding = g.lines = glide.on = 0;
     g.mx = g.my = g.cur_y = -1;
     g.cur[0] = 0;
+    g.tip.n = 0;
 }
 
 /* columns sx.. of a strip, sw wide, at x pixels from the left */
@@ -462,16 +472,16 @@ static void strip_at(unsigned id, unsigned pid, int x, int sx, int sw) {
     term_place(&z.t, id, pid, x / z.t.cell_w + 1, 1, x % z.t.cell_w, 0, sx, z.h.view, sw, z.h.h, Z_CHART);
 }
 
-/* rows r0..r1-1 of every strip */
-static void send_rows(int r0, int r1) {
+/* rows r0..r1-1 of strips from..to-1 */
+static void send_rows(int from, int to, int r0, int r1) {
     struct heat *h = &z.h;
     size_t stride = (size_t)h->w * 3;
-    for (int j = 0; j < g.strips && r0 < r1; j++)
+    for (int j = from; j < to && r0 < r1; j++)
         term_image(&z.t, IMG_STRIP + j, h->comp + r0 * stride + (size_t)j * SW * 3, stride,
                    j * SW + SW <= h->w ? SW : h->w - j * SW, r1 - r0, 1, 0, r0);
 }
 
-static void strips_draw(int what, int64_t lo, int64_t hi) {
+static void strips_draw(int what, const struct span *changed) {
     struct heat *h = &z.h;
     struct term *t = &z.t;
     int w = h->w, n = (w + SW - 1) / SW, moved = 0;
@@ -489,30 +499,39 @@ static void strips_draw(int what, int64_t lo, int64_t hi) {
         g.strips = n;
         g.band_lo = 0;
         g.band_hi = h->hb;
+        g.next = n;
         g.axis_top = NAN;
         moved = 1;
     } else if (what == 2) {                     /* everything changed */
-        send_rows(want_lo, want_hi);
+        g.next = 0;
         g.band_lo = want_lo;
         g.band_hi = want_hi;
-    } else if (what == 1) {                     /* only what changed: a column or a few */
-        if (hi - lo >= w) lo = hi - w + 1;
-        for (int64_t k = lo; k <= hi;) {
+    } else for (int i = 0; what && i < 2; i++) {        /* only what changed: a column or a few */
+        int64_t hi = changed[i].hi;
+        for (int64_t k = changed[i].lo; k <= hi;) {
             int slot = (int)(k % w), j = slot / SW, end = j * SW + SW < w ? j * SW + SW : w;
             int run = end - slot < hi - k + 1 ? end - slot : (int)(hi - k + 1);
-            term_image(t, IMG_STRIP + j, h->comp + (size_t)g.band_lo * stride + (size_t)slot * 3, stride, run,
-                       g.band_hi - g.band_lo, 1, slot - j * SW, g.band_lo);
+            if (j < g.next)
+                term_image(t, IMG_STRIP + j, h->comp + (size_t)g.band_lo * stride + (size_t)slot * 3, stride, run,
+                           g.band_hi - g.band_lo, 1, slot - j * SW, g.band_lo);
             k += run;
         }
     }
+    if (g.next < n) {                           /* a few a frame under a glide, or the rest at once */
+        int to = glide.on ? g.next + 1 + n / 20 : n;
+        if (to > n) to = n;
+        send_rows(g.next, to, g.band_lo, g.band_hi);
+        g.next = to;
+    }
     if (h->view < g.band_lo || h->view + h->h > g.band_hi) {   /* scrolled off what kitty has */
         if (want_hi < g.band_lo || want_lo > g.band_hi) {
-            send_rows(want_lo, want_hi);
+            send_rows(0, n, want_lo, want_hi);
             g.band_lo = want_lo;
             g.band_hi = want_hi;
+            g.next = n;
         } else {
-            if (want_lo < g.band_lo) send_rows(want_lo, g.band_lo), g.band_lo = want_lo;
-            if (want_hi > g.band_hi) send_rows(g.band_hi, want_hi), g.band_hi = want_hi;
+            if (want_lo < g.band_lo) send_rows(0, g.next, want_lo, g.band_lo), g.band_lo = want_lo;
+            if (want_hi > g.band_hi) send_rows(0, g.next, g.band_hi, want_hi), g.band_hi = want_hi;
         }
     }
     int64_t s0 = (h->k + 1) % w;
@@ -550,11 +569,10 @@ static void strips_draw(int what, int64_t lo, int64_t hi) {
     }
 }
 
-/* The picture a glide stretches: what the heatmap has on screen now. */
+/* The picture a glide stretches: what the heatmap has on screen now, without anything on it. */
 static void glide_picture(void) {
-    int64_t lo, hi;
-    if (heat_compose(&z.h, &lo, &hi)) g.stale = 1;
-    paint(glide.px, z.h.w, &z.h);
+    paint(glide.px, z.h.w, &z.h, z.h.pix);
+    marks_take(&glide.was, &z.h);
     glide.pic = cam_heat();
     glide.fresh = 1;
 }
@@ -596,7 +614,10 @@ static void glide_move(void) {
                              a.right + (b.right - a.right) * p, a.dt + (b.dt - a.dt) * p };
 }
 
-/* The part of the picture the camera sees, over the whole chart, and an axis to match. */
+static int tile_w(int w) { return w > 128 * TILES ? (w + TILES - 1) / TILES : 128; }
+
+/* The part of the picture the camera sees, over the whole chart, what goes on it, and an axis
+ * to match. */
 static void glide_draw(void) {
     struct heat *h = &z.h;
     struct term *t = &z.t;
@@ -609,6 +630,24 @@ static void glide_draw(void) {
     int y0 = u > 0 ? (int)lround(u) : 0, y1 = d < h->h ? (int)lround(d) : h->h;
     if (x1 > x0 && y1 > y0)
         term_stretch(t, IMG_GLIDE, 1, 1, 1, g.img_cols, t->rows - 1, x0, y0, x1 - x0, y1 - y0, Z_GLIDE);
+    marks_take(&glide.is, h);
+    int tw = tile_w(h->w);
+    for (int j = 0; j * tw < h->w; j++) {       /* each only as tall as what's in it */
+        int n = h->w - j * tw < tw ? h->w - j * tw : tw, lo = h->h, hi = -1;
+        size_t row = (size_t)n * 4;
+        marks_draw(&glide.was, &glide.is, &c, h->w, h->h, j * tw, n, glide.tile, &lo, &hi);
+        marks_draw(&glide.is, NULL, &c, h->w, h->h, j * tw, n, glide.tile, &lo, &hi);
+        if (hi < lo) {
+            if (g.tile[j]) term_forget(t, IMG_TILE + j);
+            g.tile[j] = 0;
+            continue;
+        }
+        term_image_rgba(t, IMG_TILE + j, glide.tile + lo * row, n, hi - lo + 1);
+        term_place(t, IMG_TILE + j, 1, j * tw / t->cell_w + 1, lo / t->cell_h + 1, j * tw % t->cell_w, lo % t->cell_h,
+                   0, 0, n, hi - lo + 1, Z_MARKS);
+        g.tile[j] = 1;
+        memset(glide.tile + lo * row, 0, (hi - lo + 1) * row);
+    }
     rect(glide.axis, g.ax_w, h->h, 0, 0, g.ax_w, h->h, AXIS_BG);
     axis_labels(glide.axis, g.ax_w, h->h, 0, c.top, c.dp, h->book.tick, z.precision, z.font);
     term_image(t, IMG_GLIDE_AXIS, glide.axis, (size_t)g.ax_w * 3, g.ax_w, h->h, 0, 0, 0);
@@ -616,16 +655,13 @@ static void glide_draw(void) {
     g.gliding = 1;
 }
 
-static void gfx_draw(int what, int64_t lo, int64_t hi) {
+static void gfx_draw(int what, const struct span *changed) {
     struct heat *h = &z.h;
     struct term *t = &z.t;
-    if (glide.on) {
-        glide_draw();
-        if (what) g.stale = 1;
-    } else {
-        strips_draw(g.stale ? 2 : what, lo, hi);
-        g.stale = 0;
-        if (g.gliding) term_forget(t, IMG_GLIDE), term_forget(t, IMG_GLIDE_AXIS);
+    if (what >= 0) strips_draw(what, changed);
+    if (glide.on) glide_draw();
+    else if (g.gliding) {
+        term_forget(t, IMG_GLIDE), term_forget(t, IMG_GLIDE_AXIS), tiles_forget();
         g.gliding = 0;
     }
     struct cam c = cam();
@@ -660,7 +696,7 @@ static void cells_draw(void) {
     struct term *t = &z.t;
     uint8_t *px = term_canvas(t, z.h.w, z.h.h);
     if (!px) return;
-    paint(px, z.h.w, &z.h);
+    paint(px, z.h.w, &z.h, z.h.comp);
     term_present_cells(t);
     if (!z.h.top) return;
     double mid = heat_mid(&z.h), top = z.h.top - z.h.view * z.h.dp, step = nice_step(z.h.dp, 6, z.h.book.tick);
@@ -676,8 +712,6 @@ static void cells_draw(void) {
 /* ---- the mouse: a cross, its price on the axis, and a box that says what's there */
 
 enum { AWAY, CHART, AXIS };
-
-static struct { int n, row, col, w; char s[1024]; } tip;    /* the box on screen, n lines */
 
 static double floor_tick(double p) { return floor(p / z.h.book.tick + 1e-6) * z.h.book.tick; }
 
@@ -706,28 +740,85 @@ static int tip_lines(char s[4][48]) {
     return n;
 }
 
-/* Text on top of the images, written only when it changes. */
+/* Right of the mouse and below, or on the other side if there's no room. */
+static int beside(int at, int gap, int size, int room) { return at + gap + size <= room ? at + gap : at - gap - size; }
+
+/* A small image that follows the mouse to the pixel. It's only sent when what it says changes. */
 static void tip_draw(void) {
     struct term *t = &z.t;
-    char line[4][48], s[sizeof tip.s] = "";
-    int n = z.over == CHART && z.h.top ? tip_lines(line) : 0, w = 0;
+    char s[4][48] = { 0 };
+    int n = z.over == CHART && z.h.top ? tip_lines(s) : 0, len = 0;
     for (int i = 0; i < n; i++)
-        if ((int)strlen(line[i]) + 2 > w) w = (int)strlen(line[i]) + 2;
-    int cols = t->cols - z.axis_cols, rows = t->rows - 1;
-    int col = (t->gfx ? z.mx / t->cell_w : z.mx) + 1, row = (t->gfx ? z.my / t->cell_h : z.my / 2) + 1;
-    col = col + 1 + w <= cols ? col + 2 : col - 1 - w;      /* right of the mouse and below, if there's room */
-    row = row + n <= rows ? row + 1 : row - n;
-    if (col < 1 || row < 1) n = 0;
-    for (int i = 0, len = 0; i < n; i++)
-        len += snprintf(s + len, sizeof s - (size_t)len, "\033[%d;%dH\033[48;2;24;28;37;38;2;%sm %-*s\033[0m", row + i,
-                        col, i ? "160;168;180" : "235;239;243", w - 1, line[i]);
-    if (t->gfx) {
-        if (tip.n == n && !strcmp(s, tip.s)) return;
-        for (int i = 0; i < tip.n; i++) term_printf(t, "\033[%d;%dH%*s", tip.row + i, tip.col, tip.w, "");
-    }                                           /* half blocks: they were just all drawn again */
-    tip.n = n, tip.row = row, tip.col = col, tip.w = w;
-    strcpy(tip.s, s);
-    term_printf(t, "%s", s);
+        if ((int)strlen(s[i]) > len) len = (int)strlen(s[i]);
+    if (!t->gfx) {                              /* half blocks: text, over what was just drawn */
+        int col = beside(z.mx, 2, len + 2, z.h.w) + 1, row = beside(z.my / 2, 1, n, z.h.h / 2) + 1;
+        for (int i = 0; i < n && col > 0 && row > 0; i++)
+            term_printf(t, "\033[%d;%dH\033[48;2;24;28;37;38;2;%sm %-*s\033[0m", row + i, col,
+                        i ? "160;168;180" : "225;230;235", len + 1, s[i]);
+        return;
+    }
+    const struct font *f = z.font;
+    int pad = f->w + 1, line = f->h + f->h * 2 / 3, w = len * f->w + 2 * pad, h = n * line - (line - f->h) + 2 * pad;
+    int x = beside(z.mx, 2 * f->w, w, z.h.w), y = beside(z.my, 2 * f->w, h, z.h.h);
+    if (!n || x < 0 || y < 0) {
+        if (g.tip.n) term_unplace(t, IMG_TIP, 1);
+        g.tip.n = 0;
+        return;
+    }
+    if (n != g.tip.n || memcmp(s, g.tip.s, sizeof s)) {
+        uint8_t *px = malloc((size_t)w * h * 3);
+        if (!px) return;
+        rect(px, w, h, 0, 0, w, h, CUR_BG);     /* a thin border */
+        rect(px, w, h, 1, 1, w - 2, h - 2, TIP_BG);
+        for (int i = 0; i < n; i++) text(px, w, h, pad, pad + i * line, s[i], i ? TIP_FG : CUR_FG, f);
+        term_image(t, IMG_TIP, px, (size_t)w * 3, w, h, 0, 0, 0);
+        free(px);
+        memcpy(g.tip.s, s, sizeof s);
+        g.tip.n = n;
+        g.tip.x = -1;
+    }
+    if (x == g.tip.x && y == g.tip.y) return;
+    term_place(t, IMG_TIP, 1, x / t->cell_w + 1, y / t->cell_h + 1, x % t->cell_w, y % t->cell_h, 0, 0, w, h, Z_TIP);
+    g.tip.x = x;
+    g.tip.y = y;
+}
+
+/* ---- the keys, in a window in the middle. Text, so it's over every image */
+
+static void help_draw(void) {
+    static const char *const keys[][2] = {
+        { "drag, arrows", "pan" },
+        { "scroll, + -", "zoom time" },
+        { "ctrl+scroll, [ ]", "zoom price" },
+        { "scroll on the axis", "zoom price" },
+        { "f", "back to now, fit the price" },
+        { "space", "pause" },
+        { ", .", "slower, faster" },
+        { "k", "close this" },
+        { "q", "quit" },
+    };
+    struct term *t = &z.t;
+    int skip = z.replay ? 0 : 2;                /* space , . are only for replays */
+    int n = (int)(sizeof keys / sizeof *keys) - skip, w = 2 + 18 + 3 + 26 + 4;
+    int col = (t->cols - w) / 2 + 1, row = (t->rows - 1 - n - 4) / 2 + 1;
+    if (t->gfx && z.help == z.help_on) return;  /* it stays, and nothing's drawn over it */
+    if (col < 1) col = 1;
+    if (row < 1) row = 1;
+    for (int i = 0; i < n + 4 && row + i < t->rows && (z.help || z.help_on); i++) {
+        const char *edge = "\033[48;2;24;28;37;38;2;62;70;86m";
+        term_printf(t, "\033[%d;%dH", row + i, col);
+        if (!z.help) term_printf(t, "\033[0m%*s", w, "");       /* the chart's under it */
+        else if (!i || i == n + 3) {
+            term_printf(t, "%s%s", edge, i ? "\u2570" : "\u256d\u2500 \033[38;2;225;230;235mkeybinds\033[38;2;62;70;86m ");
+            for (int c = i ? 0 : 11; c < w - 2; c++) term_printf(t, "\u2500");
+            term_printf(t, "%s\033[0m", i ? "\u256f" : "\u256e");
+        } else {
+            const char *const *k = i > 1 && i < n + 2 ? keys[i - 2 < 5 ? i - 2 : i - 2 + skip] : (const char *const[2]){ "", "" };
+            term_printf(t, "%s\u2502  \033[38;2;225;230;235m%-18s   \033[38;2;160;168;180m%-26s  %s\u2502\033[0m", edge, k[0],
+                        k[1], edge);
+        }
+    }
+    z.help_on = z.help;
 }
 
 static void cross_draw(void) {
@@ -792,15 +883,30 @@ static void layout(void) {
         g.box = realloc(g.box, (size_t)g.ax_w * box_height(z.font) * 3);
         glide.px = realloc(glide.px, (size_t)z.h.w * z.h.h * 3);
         glide.axis = realloc(glide.axis, (size_t)g.ax_w * z.h.h * 3);
+        free(glide.tile);
+        glide.tile = calloc((size_t)tile_w(z.h.w) * z.h.h, 4);
         g.axis_top = NAN;
         g.mid[0] = 0;
         g.mid_y = INT_MIN;
     }
     term_printf(t, "\033[0m\033[2J");
     z.bar[0] = 0;
-    tip.n = 0;
+    z.help_on = 0;
     center(!isnan(mid) ? mid : 0);
     if (isnan(mid)) z.h.top = 0;
+}
+
+#define SEP "\033[38;2;60;66;78m \u2502 \033[38;2;140;148;160m"
+
+/* How wide text is on screen, without its escape codes. */
+static int cells(const char *s) {
+    int n = 0, esc = 0;
+    for (; *s; s++) {
+        if (*s == '\033') esc = 1;
+        n += !esc && (*s & 0xc0) != 0x80;
+        if (*s == 'm') esc = 0;
+    }
+    return n;
 }
 
 /* Written only when it changes. The numbers in it change 4 times a second. */
@@ -808,7 +914,7 @@ static void status(struct term *t) {
     int64_t n0 = now(CLOCK_MONOTONIC);
     if (n0 - z.stats_at > 250 * MS || !z.stats[0]) {
         char a[16], b[16], c[16], col[32], where[64] = "";
-        const char *sep = "\033[38;2;60;66;78m \xe2\x94\x82 \033[38;2;140;148;160m";
+        const char *sep = SEP;
         fmt_dur(z.h.dt, col);
         if (!z.live) {
             char back[32];
@@ -826,32 +932,36 @@ static void status(struct term *t) {
                      fmt_ns(win_p50(&z.draw_w), c));
         z.stats_at = n0;
     }
-    const char *hint = z.note[0] ? z.note : "q  drag or arrows pan  scroll or +- time  ctrl+scroll or [] price  f fit";
-    int room = t->cols - (int)strlen(z.name) - 7, esc = 0;      /* what's left of the row for it */
-    for (const char *p = z.stats; *p; p++) {
-        if (*p == '\033') esc = 1;
-        if (!esc && (*p & 0xc0) != 0x80) room--;
-        if (*p == 'm') esc = 0;
+    /* Too narrow for all of it: the last numbers go, one at a time, not half of one. */
+    const char *end = z.note[0] ? z.note : "\033[38;2;225;230;235mk\033[38;2;140;148;160m  keybinds";
+    char stats[sizeof z.stats];
+    strcpy(stats, z.stats);
+    while (1 + cells(z.name) + 3 + cells(stats) + 3 + cells(end) + 1 > t->cols) {
+        char *cut = NULL;
+        for (char *p = stats; (p = strstr(p, SEP)); p++) cut = p;
+        if (!cut) break;
+        *cut = 0;
     }
     char s[sizeof z.bar];
-    snprintf(s, sizeof s,
-             "\033[%d;1H\033[48;2;17;20;27m\033[K \033[1;38;2;225;230;235m%s\033[22;38;2;60;66;78m \xe2\x94\x82 "
-             "\033[38;2;140;148;160m%s\033[38;2;60;66;78m \xe2\x94\x82 \033[38;2;95;102;115m%.*s\033[0m",
-             t->rows, z.name, z.stats, room > 0 ? room : 0, hint);
+    snprintf(s, sizeof s, "\033[%d;1H\033[48;2;17;20;27m\033[K \033[1;38;2;225;230;235m%s\033[22m" SEP "%s" SEP "%s\033[0m",
+             t->rows, z.name, stats, end);
     if (!strcmp(s, z.bar)) return;
     strcpy(z.bar, s);
     term_printf(t, "%s", s);
 }
 
 static void draw(void) {
-    int64_t t0 = now(CLOCK_MONOTONIC), lo = 0, hi = -1;
+    int64_t t0 = now(CLOCK_MONOTONIC);
     struct term *t = &z.t;
-    int what = heat_compose(&z.h, &lo, &hi);
+    struct span changed[2];
     if (glide.on) glide_move();
+    /* Early in a glide the chart under it can wait: another zoom might be right behind. */
+    int what = glide.on && t0 - glide.t0 < GLIDE / 3 ? -1 : heat_compose(&z.h, changed);
     term_printf(t, "\033[?2026h");          /* the terminal shows it all at once */
-    if (t->gfx) gfx_draw(what, lo, hi), cross_draw();
+    if (t->gfx) gfx_draw(what, changed), cross_draw();
     else cells_draw();
     tip_draw();
+    help_draw();
     status(t);
     term_printf(t, "\033[?2026l");
     term_flush(t);
@@ -864,7 +974,7 @@ static void draw(void) {
         win_add(&z.exch_w, (double)(wall - z.pending_exch));
         z.pending_recv = 0;
     }
-    z.drawn_at = t1;
+    z.drawn_at = t0;
     z.dirty = glide.on;
     seen.top = z.h.top, seen.dp = z.h.dp, seen.dt = z.h.dt, seen.view = z.h.view, seen.cam = cam_heat();
 }
@@ -903,6 +1013,7 @@ static void zoom_price(int out, double y) {
 
 static void press(int key, int ev) {
     int64_t t = now(CLOCK_MONOTONIC);
+    z.dirty = 1;
     if (key >= ARROW) {
         int a = key - ARROW;
         int64_t last = z.held_seen[a];
@@ -923,7 +1034,8 @@ static void press(int key, int ev) {
     else if (key == ']' || key == '[') zoom_price(key == '[', z.h.h / 2.0);                 /* and the middle */
     else if (key == 'f') {
         z.fit = z.live = z.refit = z.by_hand = 1;
-    } else if (key == ' ' && z.replay) z.paused = !z.paused;
+    } else if (key == 'k' || (key == 27 && z.help)) z.help = !z.help;
+    else if (key == ' ' && z.replay) z.paused = !z.paused;
     else if (key == '.' && z.replay) z.speed *= 2;
     else if (key == ',' && z.replay) z.speed /= 2;
     else return;
@@ -1121,15 +1233,16 @@ static int ppm(const char *out, int w, int h, double at) {
     int64_t t0 = now(CLOCK_MONOTONIC);
     heat_rebuild(&z.h, &z.tape, upto, right);
     int64_t t1 = now(CLOCK_MONOTONIC);
-    int64_t a, b, t2 = now(CLOCK_MONOTONIC);
-    heat_compose(&z.h, &a, &b);
+    struct span s2[2];
+    int64_t t2 = now(CLOCK_MONOTONIC);
+    heat_compose(&z.h, s2);
     int64_t t3 = now(CLOCK_MONOTONIC);
     char s[32];
     snprintf(s, sizeof s, "%.*f", z.precision, heat_mid(&z.h));
     int cw = w + axis_width(z.font, (int)strlen(s));
     uint8_t *px = malloc((size_t)cw * h * 3);
     double top = z.h.top - z.h.view * z.h.dp;
-    paint(px, cw, &z.h);
+    paint(px, cw, &z.h, z.h.comp);
     rect(px, cw, h, w, 0, cw - w, h, AXIS_BG);
     axis_labels(px, cw, h, w, top, z.h.dp, z.h.book.tick, z.precision, z.font);
     mid_label(px, cw, h, w, (int)((top - heat_mid(&z.h)) / z.h.dp), s, z.font);
@@ -1152,7 +1265,8 @@ static void usage(FILE *f) {
                "  -d ms   time per column (default 100)\n"
                "  -r x    replay speed (default 1)\n"
                "keys:  q quit, arrows pan (hold to keep going), + - time zoom, [ ] price zoom,\n"
-               "       f back to now and fit the price, space pause, , . slower/faster (replay)\n"
+               "       f back to now and fit the price, space pause, , . slower/faster (replay),\n"
+               "       k all of these on screen\n"
                "mouse: drag to pan, scroll to zoom time, ctrl+scroll or scroll on the axis for price\n");
 }
 
@@ -1205,19 +1319,25 @@ int main(int argc, char **argv) {
     z.wall = now(CLOCK_MONOTONIC);
     if (z.replay && z.tape.n) z.vnow = z.tape.ev[0].ts + (int64_t)(at * 1e9);
 
+    int64_t ran = 0;
     while (!quit) {
         int64_t t = now(CLOCK_MONOTONIC);
         int moving = !z.loading && (z.dirty || z.h.view != lround(z.vt) || z.end != llround(z.et) || z.held[0] ||
                                     z.held[1] || z.held[2] || z.held[3] || z.owed[0] > 0 || z.owed[1] > 0 ||
                                     z.owed[2] > 0 || z.owed[3] > 0 || (z.replay ? !z.paused : z.synced));
-        int wait = moving ? (int)((z.drawn_at + 4 * MS - t) / MS) : 250;
+        /* The next frame starts FRAME after the last one did, or as soon as something comes in after that. */
+        int64_t due = z.drawn_at + FRAME, look = ran + FRAME, wait = z.dirty || look < due ? due - t : look - t;
+        if (!moving) wait = 250 * MS;
+        if (wait < 0) wait = 0;
         struct pollfd p[2] = { { 0, POLLIN, 0 }, { z.fd, POLLIN, 0 } };
-        poll(p, z.fd >= 0 ? 2 : 1, wait < 0 ? 0 : wait > 250 ? 250 : wait);
-        if (p[0].revents & POLLIN) read_keys();
-        if (z.fd >= 0 && p[1].revents) live_read();
+        int woke = ppoll(p, z.fd >= 0 ? 2 : 1, &(struct timespec){ 0, wait < 250 * MS ? wait : 250 * MS }, NULL) > 0;
+        if (woke && p[0].revents & POLLIN) read_keys();
+        if (woke && z.fd >= 0 && p[1].revents) live_read();
         t = now(CLOCK_MONOTONIC);
         if (!z.replay && z.fd < 0 && t >= z.retry_at && (z.fd = dial()) < 0) z.retry_at = t + 1000 * MS;
         if (!z.ready || z.loading) continue;
+        if (t < due || (!woke && t < look)) continue;
+        ran = t;
         trim();
         if (resized) { resized = 0; layout(); z.dirty = 1; }
 
@@ -1252,7 +1372,7 @@ int main(int argc, char **argv) {
             if (heat_set_ref(&z.h, heat_sample_ref(&z.h))) z.dirty = 1;
         }
         if (!z.h.top || z.refit) continue;      /* just opened: the first picture is the fitted one */
-        if (z.dirty && now(CLOCK_MONOTONIC) - z.drawn_at >= 4 * MS) draw();
+        if (z.dirty) draw();
     }
     if (z.t.gfx) gfx_forget_all();
     term_close(&z.t);

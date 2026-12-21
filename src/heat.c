@@ -2,9 +2,12 @@
 #include "heat.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+
+static const struct span NOTHING = { INT64_MAX, INT64_MIN };
 
 /* Straight from the kernel: mremap moves pages, not bytes, so growing never copies, and the
  * start can go without moving the rest. Memory is only used once there's something in it. */
@@ -172,7 +175,27 @@ static void color_span(struct heat *h, int s0, int s1) {
     }
 }
 
-static void color_all(struct heat *h) { color_span(h, 0, h->w); }
+/* Slots 0..w-1 on 4 cores: for work on every pixel, where a slot only touches its own. A zoom
+ * has to be drawn within a frame or two, and starting a thread is a few µs. */
+struct part { struct heat *h; void (*f)(struct heat *, int, int); int a, b; };
+static void *part_run(void *arg) {
+    struct part *p = arg;
+    p->f(p->h, p->a, p->b);
+    return NULL;
+}
+static void on_cores(struct heat *h, void (*f)(struct heat *, int, int)) {
+    enum { N = 4 };
+    struct part p[N];
+    pthread_t id[N];
+    for (int i = 0; i < N; i++) {
+        p[i] = (struct part){ h, f, h->w * i / N, h->w * (i + 1) / N };
+        if (i == N - 1 || pthread_create(&id[i], NULL, part_run, &p[i])) part_run(&p[i]), id[i] = pthread_self();
+    }
+    for (int i = 0; i < N; i++)
+        if (!pthread_equal(id[i], pthread_self())) pthread_join(id[i], NULL);
+}
+
+static void color_all(struct heat *h) { on_cores(h, color_span); }
 
 /* ---- the heatmap */
 
@@ -184,8 +207,7 @@ int heat_init(struct heat *h, double tick) {
     h->dp = h->book.tick;
     h->ref = 1;
     h->dot = 4;
-    h->dirty_lo = INT64_MAX;
-    h->dirty_hi = INT64_MIN;
+    h->dirty[0] = h->dirty[1] = NOTHING;
     h->keep_lo = 1;
     h->keep_hi = 0;
     h->prev = -1;
@@ -196,7 +218,7 @@ static void free_view(struct heat *h) {
     free(h->cell);
     free(h->pix);
     free(h->comp);
-    for (int s = 0; s < 2; s++) free(h->best_row[s]), free(h->best_px[s]);
+    for (int s = 0; s < 2; s++) free(h->best_px[s]);
     free(h->slot_k);
     free(h->changed);
     free(h->is_changed);
@@ -227,7 +249,6 @@ static void forget(struct heat *h) {
 static void blank(struct heat *h) {
     for (int i = 0; i < h->w; i++) {
         h->slot_k[i] = INT64_MIN;
-        h->best_row[0][i] = h->best_row[1][i] = -1;
         h->best_px[0][i] = h->best_px[1][i] = NAN;
     }
     h->all_dirty = 1;
@@ -235,14 +256,21 @@ static void blank(struct heat *h) {
 }
 
 static void mark(struct heat *h, int64_t a, int64_t b) {
-    if (a < h->dirty_lo) h->dirty_lo = a;
-    if (b > h->dirty_hi) h->dirty_hi = b;
+    struct span *near = NULL;                   /* into the one that grows least */
+    int64_t least = INT64_MAX;
+    for (struct span *s = h->dirty; s < h->dirty + 2; s++) {
+        int64_t grows = b - a + 64;             /* or a new one, if it's not next to the other */
+        if (s->lo <= s->hi) grows = (a < s->lo ? s->lo - a : 0) + (b > s->hi ? b - s->hi : 0);
+        if (grows < least) least = grows, near = s;
+    }
+    if (a < near->lo) near->lo = a;
+    if (b > near->hi) near->hi = b;
 }
 
 /* Trade dots: sized by the cube root of the size, against the average trade when it happened. */
-static float dot_radius(const struct heat *h, const struct dot *d) {
-    float r = h->dot * cbrtf((d->buy + d->sell) / d->scale) * .5f;
-    return r < h->dot * .6f ? h->dot * .6f : r > h->dot * 4 ? h->dot * 4 : r;
+static float dot_radius(float dot, const struct dot *d) {
+    float r = dot * cbrtf((d->buy + d->sell) / d->scale) * .5f;
+    return r < dot * .6f ? dot * .6f : r > dot * 4 ? dot * 4 : r;
 }
 
 /* how far any dot can reach from its column */
@@ -257,25 +285,21 @@ int heat_resize(struct heat *h, int w, int rows) {
     h->cell = calloc((size_t)w * h->hb, sizeof *h->cell);
     h->pix = calloc((size_t)w * h->hb, 3);
     h->comp = calloc((size_t)w * h->hb, 3);
-    for (int s = 0; s < 2; s++) {
-        h->best_row[s] = malloc((size_t)w * sizeof(int16_t));
-        h->best_px[s] = malloc((size_t)w * sizeof(double));
-    }
+    for (int s = 0; s < 2; s++) h->best_px[s] = malloc((size_t)w * sizeof(double));
     h->slot_k = malloc((size_t)w * sizeof(int64_t));
     h->changed = malloc((size_t)h->hb * sizeof(int));
     h->is_changed = calloc((size_t)h->hb, 1);
     h->nchanged = 0;
-    if (!h->cell || !h->pix || !h->comp || !h->best_row[0] || !h->best_row[1] || !h->best_px[0] || !h->best_px[1] ||
-        !h->slot_k || !h->changed || !h->is_changed)
+    if (!h->cell || !h->pix || !h->comp || !h->best_px[0] || !h->best_px[1] || !h->slot_k || !h->changed ||
+        !h->is_changed)
         return -1;
     blank(h);
     return 0;
 }
 
-static int row_of(const struct heat *h, double price) {
-    double r = (h->top - price) / h->dp;
-    return r >= 0 && r < h->hb ? (int)r : -1;
-}
+/* Prices are often exactly on the edge of a row: the bit extra keeps rounding from picking the
+ * one before. */
+static double row_at(double top, double dp, double price) { return floor((top - price) / dp + 1e-6); }
 
 /* Ladder slot i changed: so did its row. Past a quarter of the rows, summing them all is
  * as quick. */
@@ -308,7 +332,7 @@ static void raster(struct heat *h, int64_t k) {
     h->slot_k[slot] = k;
     mark(h, k, k);
     const struct ladder *l = &h->book;
-    for (int s = 0; s < 2; s++) h->best_row[s][slot] = -1, h->best_px[s][slot] = NAN;
+    h->best_px[0][slot] = h->best_px[1][slot] = NAN;
     if (!l->n) {
         memset(col, 0, (size_t)h->hb * sizeof *col);
         color(h, slot);
@@ -339,14 +363,8 @@ static void raster(struct heat *h, int64_t k) {
         for (int64_t i = a; i < b; i++) sum += l->size[0][i] + l->size[1][i];
         col[r] = sum;
     }
-    if (l->best[0] >= 0) {
-        h->best_px[0][slot] = (l->best[0] + l->base) * l->tick;
-        h->best_row[0][slot] = (int16_t)row_of(h, h->best_px[0][slot]);
-    }
-    if (l->best[1] < l->n) {
-        h->best_px[1][slot] = (l->best[1] + l->base) * l->tick;
-        h->best_row[1][slot] = (int16_t)row_of(h, h->best_px[1][slot]);
-    }
+    if (l->best[0] >= 0) h->best_px[0][slot] = (l->best[0] + l->base) * l->tick;
+    if (l->best[1] < l->n) h->best_px[1][slot] = (l->best[1] + l->base) * l->tick;
     if (!h->bulk) {                             /* a rebuild colours them all at the end */
         if (incremental) color_from(h, slot, prev);
         else color(h, slot);
@@ -384,19 +402,20 @@ static int dot_room(struct heat *h) {
 
 static void add_dot(struct heat *h, int64_t col, const struct zq_event *e) {
     float buy = zq_side(e) == ZQ_BID ? (float)e->size : 0, sell = (float)e->size - buy;
+    int drawn = col >= h->keep_lo && col <= h->keep_hi;     /* going back over it: it's on screen already */
     for (size_t i = h->ndots; i-- && h->dots[i].col == col;)
         if (h->dots[i].price == e->price) {
             h->dots[i].buy += buy;
             h->dots[i].sell += sell;
-            int r = (int)ceilf(dot_radius(h, &h->dots[i]) + 1);
-            mark(h, col - r, col + r);
+            int r = (int)ceilf(dot_radius(h->dot, &h->dots[i]) + 1);
+            if (!drawn) mark(h, col - r, col + r);
             return;
         }
     if (!dot_room(h)) return;
     float scale = (float)(h->trade_avg > 0 ? h->trade_avg : e->size);
     h->dots[h->ndots] = (struct dot){ col, e->price, buy, sell, scale };
-    int r = (int)ceilf(dot_radius(h, &h->dots[h->ndots++]) + 1);
-    mark(h, col - r, col + r);
+    int r = (int)ceilf(dot_radius(h->dot, &h->dots[h->ndots++]) + 1);
+    if (!drawn) mark(h, col - r, col + r);
     h->trade_avg += (e->size - h->trade_avg) * 0.01;
 }
 
@@ -507,7 +526,8 @@ static void replay(struct heat *h, const struct tape *t, size_t n, int64_t end) 
     int64_t first = end - h->w + 1, last = h->keep_lo <= h->keep_hi ? h->keep_lo - 1 : end;
     size_t stride = (size_t)h->w * 3;
     forget(h);
-    mark(h, first, last);
+    mark(h, first, last + 1);                   /* the next one's best bid and ask join up with it */
+    if (last < end) mark(h, end - reach(h), end);   /* dots after `end` reached into these */
     size_t i = h->ncp;
     while (i > 0 && h->cp[i - 1].clock / h->dt >= first - reach(h)) i--;
     if (!i && h->ncp && !h->cp[0].cursor) i = 1;        /* the tape lost its start: this is it now */
@@ -539,7 +559,6 @@ static void replay(struct heat *h, const struct tape *t, size_t n, int64_t end) 
     for (int64_t k = first < 0 ? 0 : first, stop = last < h->k - 1 ? last : h->k - 1; k <= stop; k++) {
         int64_t s = k % h->w;
         h->slot_k[s] = INT64_MIN;
-        h->best_row[0][s] = h->best_row[1][s] = -1;
         h->best_px[0][s] = h->best_px[1][s] = NAN;
         memset(h->cell + s * h->hb, 0, (size_t)h->hb * sizeof *h->cell);
         for (int r = 0; r < h->hb; r++) memset(h->pix + r * stride + s * 3, 0, 3);
@@ -616,7 +635,7 @@ const struct dot *heat_dot_at(const struct heat *h, int64_t k, int row) {
     for (size_t i = h->ndots; i--;) {           /* the last one is drawn on top */
         const struct dot *d = &h->dots[i];
         if (d->col < k - reach(h)) break;
-        float dx = (float)(k - d->col), dy = (float)(row - (int)((h->top - d->price) / h->dp)), r = dot_radius(h, d) + 1;
+        float dx = (float)(k - d->col), dy = (float)(row - row_at(h->top, h->dp, d->price)), r = dot_radius(h->dot, d) + 1;
         if (dx * dx + dy * dy <= r * r) return d;
     }
     return NULL;
@@ -660,21 +679,27 @@ static void blend(uint8_t *p, const uint8_t *c, float a) {
     for (int i = 0; i < 3; i++) p[i] = (uint8_t)(p[i] + (c[i] - p[i]) * a);
 }
 
-/* The part of a trade's pie that falls in column k: green for the share bought aggressively,
- * red for sold, clockwise from the top. Which side of the split a pixel is on is a cross
- * product, no angles. */
-static void dot_column(struct heat *h, const struct dot *d, int64_t k, uint8_t *col) {
-    float total = d->buy + d->sell, r = dot_radius(h, d);
-    int dx = (int)(k - d->col);
+/* The same over pixels that can be see-through (RGBA). */
+static void blend4(uint8_t *p, const uint8_t *c, float a) {
+    float under = p[3] / 255.f * (1 - a), all = a + under;
+    for (int i = 0; i < 3; i++) p[i] = (uint8_t)((c[i] * a + p[i] * under) / all + .5f);
+    p[3] = (uint8_t)(all * 255 + .5f);
+}
+
+/* Column dx of a trade's pie with radius r, its middle at row Y of `rows`: green for the share
+ * bought aggressively, red for sold, clockwise from the top. Which side of the split a pixel is
+ * on is a cross product, no angles. */
+static void dot_column(const struct dot *d, float r, int dx, int Y, int rows, uint8_t *col, size_t stride,
+                       void (*put)(uint8_t *, const uint8_t *, float)) {
     if (abs(dx) > r + 1) return;
-    int Y = (int)((h->top - d->price) / h->dp), R = (int)ceilf(r + 1);
-    float bought = d->buy / total, a = bought * 6.2831853f, sx = sinf(a), sy = -cosf(a);
+    int R = (int)ceilf(r + 1);
+    float bought = d->buy / (d->buy + d->sell), a = bought * 6.2831853f, sx = 0, sy = 0;
+    if (bought > 0 && bought < 1) sx = sinf(a), sy = -cosf(a);
     float in2 = (r - .5f) * (r - .5f), out2 = (r + .5f) * (r + .5f);
     float ring2 = r >= 2.5f ? (r - 1) * (r - 1) : out2;         /* a 1 px dark rim, if there's room */
-    size_t stride = (size_t)h->w * 3;
     for (int dy = -R; dy <= R; dy++) {
         float d2 = (float)(dx * dx + dy * dy);
-        if (d2 >= out2 || Y + dy < 0 || Y + dy >= h->hb) continue;
+        if (d2 >= out2 || Y + dy < 0 || Y + dy >= rows) continue;
         int buy;
         if (bought >= 1) buy = 1;
         else if (bought <= 0) buy = 0;
@@ -686,8 +711,20 @@ static void dot_column(struct heat *h, const struct dot *d, int64_t k, uint8_t *
         const uint8_t *c = buy ? BUY : SELL;
         uint8_t edge[3] = { (uint8_t)(c[0] / 3), (uint8_t)(c[1] / 3), (uint8_t)(c[2] / 3) };
         float cover = d2 <= in2 ? 1 : r + .5f - sqrtf(d2);         /* soft only on the rim */
-        blend(col + (size_t)(Y + dy) * stride, d2 > ring2 ? edge : c, cover * .9f);
+        put(col + (size_t)(Y + dy) * stride, d2 > ring2 ? edge : c, cover * .9f);
     }
+}
+
+/* The rows of a best bid or ask at px, joined to where it was a column before (NAN: nowhere).
+ * Either can be off the picture: the line then runs off its edge. 0: none of it shows. */
+static int line_rows(double top, double dp, int rows, double was, double px, int *r0, int *r1) {
+    if (isnan(px)) return 0;
+    double b = row_at(top, dp, px), a = isnan(was) ? b : row_at(top, dp, was);
+    double lo = fmax(fmin(a, b), 0), hi = fmin(fmax(a, b), rows - 1);
+    if (lo > hi) return 0;
+    *r0 = (int)lo;
+    *r1 = (int)hi;
+    return 1;
 }
 
 /* Best bid and ask, and the trades, over column k: its heatmap is in comp already. */
@@ -699,10 +736,9 @@ static void overlay(struct heat *h, int64_t k) {
         int64_t ps = (k - 1) % h->w;
         int prev_ok = k >= 1 && h->slot_k[ps] == k - 1;
         for (int s = 0; s < 2; s++) {                  /* best bid and ask, joined to the column before */
-            int b = h->best_row[s][slot], a = prev_ok ? h->best_row[s][ps] : -1;
-            if (b < 0) continue;
-            int lo = a < 0 || b < a ? b : a, hi = a > b ? a : b;
-            for (int r = lo; r <= hi; r++) memcpy(col + r * stride, LINE[s], 3);
+            int r0, r1;
+            if (!line_rows(h->top, h->dp, h->hb, prev_ok ? h->best_px[s][ps] : NAN, h->best_px[s][slot], &r0, &r1)) continue;
+            for (int r = r0; r <= r1; r++) memcpy(col + r * stride, LINE[s], 3);
         }
     }
     int64_t from = k - reach(h);
@@ -712,7 +748,11 @@ static void overlay(struct heat *h, int64_t k) {
         if (h->dots[m].col < from) lo = m + 1;
         else hi = m;
     }
-    for (size_t i = lo; i < h->ndots && h->dots[i].col <= k + reach(h); i++) dot_column(h, &h->dots[i], k, col);
+    for (size_t i = lo; i < h->ndots && h->dots[i].col <= k + reach(h); i++) {
+        const struct dot *d = &h->dots[i];
+        dot_column(d, dot_radius(h->dot, d), (int)(k - d->col), (int)row_at(h->top, h->dp, d->price), h->hb, col, stride,
+                   blend);
+    }
 }
 
 /* A column's heatmap into comp, black if the slot doesn't hold it. */
@@ -727,24 +767,118 @@ static void base(struct heat *h, int64_t k) {
         for (int r = 0, hb = h->hb; r < hb; r++) memset(p + r * stride, 0, 3);
 }
 
-int heat_compose(struct heat *h, int64_t *lo, int64_t *hi) {
+/* Slots a..b-1, whatever they hold. */
+static void compose_span(struct heat *h, int a, int b) {
+    size_t stride = (size_t)h->w * 3;
+    for (int r = 0; r < h->hb; r++) memcpy(h->comp + r * stride + a * 3, h->pix + r * stride + a * 3, (size_t)(b - a) * 3);
+    for (int s = a; s < b; s++) {
+        int64_t k = h->k - ((h->k - s) % h->w + h->w) % h->w;   /* the column that goes there */
+        if (k < 0 || h->slot_k[s] != k) base(h, k < 0 ? s : k);
+        if (k >= 0) overlay(h, k);
+    }
+}
+
+int heat_compose(struct heat *h, struct span what[2]) {
     int64_t first = h->k - h->w + 1;
     if (first < 0) first = 0;
-    int all = h->all_dirty;
-    int64_t a = all ? first : h->dirty_lo > first ? h->dirty_lo : first, b = all || h->dirty_hi > h->k ? h->k : h->dirty_hi;
+    int all = h->all_dirty, any = 0;
     h->all_dirty = 0;
-    h->dirty_lo = INT64_MAX;
-    h->dirty_hi = INT64_MIN;
+    for (int i = 0; i < 2; i++) {
+        struct span s = h->dirty[i];
+        what[i] = (struct span){ s.lo > first ? s.lo : first, s.hi < h->k ? s.hi : h->k };
+        h->dirty[i] = NOTHING;
+    }
     if (all) {                                  /* the heatmap in one go, then the rest on top */
-        memcpy(h->comp, h->pix, (size_t)h->w * h->hb * 3);
-        for (int64_t k = h->k - h->w + 1; k <= h->k; k++)
-            if (k < 0 || h->slot_k[k % h->w] != k) base(h, k < 0 ? k + h->w : k);
-        for (int64_t k = a; k <= b; k++) overlay(h, k);
+        on_cores(h, compose_span);
         return 2;
     }
-    if (a > b) return 0;
-    for (int64_t k = a; k <= b; k++) base(h, k), overlay(h, k);
-    *lo = a;
-    *hi = b;
-    return 1;
+    for (int i = 0; i < 2; i++)
+        for (int64_t k = what[i].lo; k <= what[i].hi; k++) base(h, k), overlay(h, k), any = 1;
+    return any;
+}
+
+/* ---- the same marks at any zoom */
+
+void marks_take(struct marks *m, const struct heat *h) {
+    if (m->w != h->w)
+        for (int s = 0; s < 2; s++) free(m->best[s]), m->best[s] = malloc((size_t)h->w * sizeof(double));
+    m->w = h->w;
+    m->k = h->k;
+    m->dt = h->dt;
+    m->dot = h->dot;
+    m->n = 0;
+    if (!m->best[0] || !m->best[1]) { m->w = 0; return; }
+    for (int i = 0; i < h->w; i++) {
+        int64_t k = h->k - h->w + 1 + i, slot = k < 0 ? 0 : k % h->w;
+        for (int s = 0; s < 2; s++) m->best[s][i] = h->slot_k[slot] == k ? h->best_px[s][slot] : NAN;
+    }
+    if (h->ndots > m->cap) {
+        free(m->dots);
+        m->dots = malloc(h->ndots * sizeof *m->dots);
+        m->cap = m->dots ? h->ndots : 0;
+        if (!m->cap) return;
+    }
+    for (size_t i = 0; i < h->ndots; i++)
+        if (h->dots[i].col > h->k - h->w - reach(h) && h->dots[i].col <= h->k) m->dots[m->n++] = h->dots[i];
+}
+
+void marks_free(struct marks *m) {
+    free(m->best[0]);
+    free(m->best[1]);
+    free(m->dots);
+    *m = (struct marks){ 0 };
+}
+
+static int covers(const struct marks *m, double t) {
+    return m && m->w && t >= (double)(m->k - m->w + 1) * (double)m->dt && t < (double)(m->k + 1) * (double)m->dt;
+}
+
+/* Best bid or ask s in column x. NAN: there's none, or it's not ours to draw. */
+static double best_at(const struct marks *m, const struct marks *but, const struct cam *c, int w, int s, int x) {
+    double t = c->right - (w - x - .5) * c->dt;
+    if (!covers(m, t) || covers(but, t)) return NAN;
+    return m->best[s][(int64_t)(t / (double)m->dt) - (m->k - m->w + 1)];
+}
+
+void marks_draw(const struct marks *m, const struct marks *but, const struct cam *c, int w, int h, int x0, int tw,
+                uint8_t *px, int *lo, int *hi) {
+    if (!m->w) return;
+    size_t stride = (size_t)tw * 4;
+    for (int s = 0; s < 2; s++) {
+        const uint8_t line[4] = { LINE[s][0], LINE[s][1], LINE[s][2], 255 };
+        double was = best_at(m, but, c, w, s, x0 - 1);
+        for (int x = 0; x < tw; x++) {
+            double at = best_at(m, but, c, w, s, x0 + x);
+            int r0, r1;
+            if (line_rows(c->top, c->dp, h, was, at, &r0, &r1)) {
+                for (int r = r0; r <= r1; r++) memcpy(px + r * stride + x * 4, line, 4);
+                if (r0 < *lo) *lo = r0;
+                if (r1 > *hi) *hi = r1;
+            }
+            was = at;
+        }
+    }
+    /* the dots that reach into it, in the order they came */
+    int far = (int)ceilf(m->dot * 4 + 1);
+    double from = c->right - (w - x0 + far + 1) * c->dt;
+    size_t a = 0, b = m->n;
+    while (a < b) {
+        size_t mid = (a + b) / 2;
+        if ((double)m->dots[mid].col * (double)m->dt < from) a = mid + 1;
+        else b = mid;
+    }
+    for (; a < m->n; a++) {
+        const struct dot *d = &m->dots[a];
+        double t = ((double)d->col + .5) * (double)m->dt;
+        int x = (int)floor(w - (c->right - t) / c->dt) - x0;
+        if (x > tw + far) break;
+        if (covers(but, t)) continue;
+        float r = dot_radius(m->dot, d);
+        int R = (int)ceilf(r + 1), Y = (int)row_at(c->top, c->dp, d->price);
+        if (Y + R < 0 || Y - R >= h || x + R < 0 || x - R >= tw) continue;
+        for (int i = x - R < 0 ? 0 : x - R; i <= x + R && i < tw; i++)
+            dot_column(d, r, i - x, Y, h, px + i * 4, stride, blend4);
+        if (Y - R < *lo) *lo = Y - R < 0 ? 0 : Y - R;
+        if (Y + R > *hi) *hi = Y + R >= h ? h - 1 : Y + R;
+    }
 }

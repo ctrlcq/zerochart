@@ -33,6 +33,8 @@ void term_present_cells(struct term *t);
  * term_image sends a w x h rectangle (rows `stride` bytes apart) as image `id`, or with
  * edit, writes it into image `id` at x,y. */
 void term_image(struct term *t, unsigned id, const uint8_t *rgb, size_t stride, int w, int h, int edit, int x, int y);
+/* One that can be see-through. */
+void term_image_rgba(struct term *t, unsigned id, const uint8_t *rgba, int w, int h);
 /* Show the part sx,sy,sw,sh of image id at cell col,row (from 1) plus X,Y pixels. */
 void term_place(struct term *t, unsigned id, unsigned pid, int col, int row, int X, int Y, int sx, int sy, int sw,
                 int sh, int z);

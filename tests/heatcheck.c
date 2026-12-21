@@ -56,9 +56,13 @@ int main(int argc, char **argv) {
         b.top = a.top;
         b.view = a.view;
         int64_t lo = d.events[0].ts / dt + 10, hi = d.events[d.count - 1].ts / dt;
-        int64_t prev = (lo + hi) / 2, x0, y0;
+        int64_t prev = (lo + hi) / 2, sent = 0, seen = 0;
+        struct span what[2];
+        struct marks mk = { 0 };
+        uint8_t *tile = calloc((size_t)128 * a.h, 4);
+        size_t off = 0;
         heat_rebuild(&a, &own, own.n, prev);
-        heat_compose(&a, &x0, &y0);
+        heat_compose(&a, what);
         b.ref = a.ref;
         b.ref_dp = a.ref_dp;
         uint8_t *m = malloc((size_t)a.w * a.hb * 3);
@@ -86,19 +90,20 @@ int main(int argc, char **argv) {
             }
             if (end < lo) end = lo;
             if (end > hi) end = hi;
-            int64_t x, y;
+            int small = llabs(end - a.k) <= 40 && a.slot_k[a.k % a.w] == a.k;
             if (rand() % 2) heat_goto(&a, &own, own.n, end + (rand() % 2 ? 1 : -1) * (1 + rand() % 30));
             heat_goto(&a, &own, own.n, end);       /* sometimes twice before a frame, like zc gliding */
-            int what = heat_compose(&a, &x, &y);
+            int all = heat_compose(&a, what) == 2;
             size_t n = (size_t)a.w * a.hb * 3, diff = 0, stride = (size_t)a.w * 3;
-            if (what == 2) memcpy(m, a.comp, n);  /* the terminal's copy: only what zc would send */
-            else if (what == 1)
-                for (int64_t k = x > y - a.w + 1 ? x : y - a.w + 1; k <= y; k++)
+            if (all) memcpy(m, a.comp, n);        /* the terminal's copy: only what zc would send */
+            for (int s = 0; !all && s < 2; s++)
+                for (int64_t k = what[s].lo; k <= what[s].hi; k++, sent += small)
                     for (int r = 0; r < a.hb; r++) memcpy(m + r * stride + k % a.w * 3, a.comp + r * stride + k % a.w * 3, 3);
+            seen += small && !all;
             heat_rebuild(&b, &t, t.n, end);
-            heat_compose(&b, &x, &y);
+            heat_compose(&b, what);
             if (heat_set_ref(&a, b.ref)) {      /* a rebuild picks its colour scale: zc does that each second */
-                heat_compose(&a, &x, &y);
+                heat_compose(&a, what);
                 memcpy(m, a.comp, n);
             }
             /* Not the leftmost column: its best bid/ask line joins the column before, and from
@@ -106,6 +111,24 @@ int main(int argc, char **argv) {
             size_t left = (size_t)((a.k + 1) % a.w);
             for (int r = 0; r < a.hb; r++) memcpy(m + r * stride + left * 3, b.comp + r * stride + left * 3, 3);
             for (size_t j = 0; j < n; j++) diff += m[j] != b.comp[j];
+            /* Zooming draws the best bid/ask and the trades on their own, at any zoom. At this one, over
+             * the plain heatmap, that has to give the same picture. Where bubbles overlap, blending them
+             * into each other first rounds differently: up to 5 of 255 off. */
+            marks_take(&mk, &b);
+            struct cam c = { b.top - b.view * b.dp, b.dp, (double)(b.k + 1) * (double)dt, (double)dt };
+            for (int x0 = 0; x0 < b.w; x0 += 128) {
+                int tw = b.w - x0 < 128 ? b.w - x0 : 128, r0 = b.h, r1 = -1;
+                marks_draw(&mk, NULL, &c, b.w, b.h, x0, tw, tile, &r0, &r1);
+                for (int r = 0; r < b.h; r++)
+                    for (int x = x0 ? 0 : 1; x < tw; x++) {     /* the leftmost again */
+                        const uint8_t *p = tile + ((size_t)r * tw + x) * 4;
+                        size_t at = (size_t)(b.view + r) * stride + (size_t)((b.k - b.w + 1 + x0 + x) % b.w) * 3;
+                        for (int c3 = 0; c3 < 3; c3++)
+                            off += abs(b.pix[at + c3] + (p[c3] - b.pix[at + c3]) * p[3] / 255 - b.comp[at + c3]) > 8;
+                        off += p[3] && (r < r0 || r > r1);
+                    }
+                memset(tile, 0, (size_t)tw * b.h * 4);
+            }
             if (diff || a.k != b.k || heat_mid(&a) != heat_mid(&b)) {
                 if (bad < 5) {
                     int64_t c0 = INT64_MAX, c1 = INT64_MIN;     /* which columns, from the right edge */
@@ -124,8 +147,12 @@ int main(int argc, char **argv) {
             }
             prev = end;
         }
-        printf("dt %4lld ms, %5.3f a row: %d jumps, %zu checkpoints, %zu events trimmed, %d wrong\n",
-               (long long)(dt / 1000000), cases[z].dp, jumps, a.ncp, lost, bad);
+        long each = seen ? (long)(sent / seen) : 0;     /* a step of up to 40 columns has to stay cheap */
+        if (each > 150 || off) bad++;
+        printf("dt %4lld ms, %5.3f a row: %d jumps, %zu checkpoints, %zu events trimmed, %ld of %d columns sent a step, "
+               "%zu marks off, %d wrong\n", (long long)(dt / 1000000), cases[z].dp, jumps, a.ncp, lost, each, a.w, off, bad);
+        marks_free(&mk);
+        free(tile);
         heat_free(&a);
         heat_free(&b);
         free(m);

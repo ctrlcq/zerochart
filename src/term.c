@@ -177,8 +177,8 @@ void term_present_cells(struct term *t) {
 }
 
 /* Big ones go through shared memory: the terminal reads it and deletes it. */
-static int send_shm(struct term *t, const char *head, const uint8_t *rgb, size_t stride, int w, int h) {
-    size_t row = (size_t)w * 3, n = row * h;
+static int send_shm(struct term *t, const char *head, const uint8_t *px, size_t stride, size_t row, int h) {
+    size_t n = row * h;
     char name[64], b64[128];
     snprintf(name, sizeof name, "/zc-%d-%u", (int)getpid(), ++t->shm_n);
     int fd = shm_open(name, O_CREAT | O_RDWR | O_EXCL, 0600);
@@ -190,21 +190,17 @@ static int send_shm(struct term *t, const char *head, const uint8_t *rgb, size_t
         shm_unlink(name);
         return -1;
     }
-    for (int y = 0; y < h; y++) memcpy(m + y * row, rgb + y * stride, row);
+    for (int y = 0; y < h; y++) memcpy(m + y * row, px + y * stride, row);
     munmap(m, n);
     b64[base64((const uint8_t *)name, strlen(name), b64)] = 0;
     term_printf(t, "\033_G%s,t=s,S=%zu;%s\033\\", head, n, b64);
     return 0;
 }
 
-void term_image(struct term *t, unsigned id, const uint8_t *rgb, size_t stride, int w, int h, int edit, int x, int y) {
-    if (w <= 0 || h <= 0) return;
-    char head[128];
-    if (edit) snprintf(head, sizeof head, "a=f,i=%u,r=1,x=%d,y=%d,s=%d,v=%d,f=24,q=2", id, x, y, w, h);
-    else snprintf(head, sizeof head, "a=t,i=%u,s=%d,v=%d,f=24,q=2", id, w, h);
-    size_t row = (size_t)w * 3, n = row * h;
+static void send(struct term *t, const char *head, const uint8_t *px, size_t stride, size_t row, int h) {
+    size_t n = row * h;
     if (t->gfx == GFX_SHM && n >= 1 << 16) {
-        if (!send_shm(t, head, rgb, stride, w, h)) return;
+        if (!send_shm(t, head, px, stride, row, h)) return;
         t->gfx = GFX_DIRECT;            /* shm stopped working: send the pixels instead */
     }
     if (n > t->pack_cap) {
@@ -213,7 +209,7 @@ void term_image(struct term *t, unsigned id, const uint8_t *rgb, size_t stride, 
         t->pack_cap = t->pack ? n : 0;
         if (!t->pack) return;
     }
-    for (int r = 0; r < h; r++) memcpy(t->pack + r * row, rgb + r * stride, row);
+    for (int r = 0; r < h; r++) memcpy(t->pack + r * row, px + r * stride, row);
     char chunk[4100];                   /* base64 in chunks of 4096 */
     for (size_t off = 0; off < n;) {
         size_t raw = n - off > 3072 ? 3072 : n - off;
@@ -225,6 +221,21 @@ void term_image(struct term *t, unsigned id, const uint8_t *rgb, size_t stride, 
         put(t, chunk, len);
         put(t, "\033\\", 2);
     }
+}
+
+void term_image(struct term *t, unsigned id, const uint8_t *rgb, size_t stride, int w, int h, int edit, int x, int y) {
+    if (w <= 0 || h <= 0) return;
+    char head[128];
+    if (edit) snprintf(head, sizeof head, "a=f,i=%u,r=1,x=%d,y=%d,s=%d,v=%d,f=24,q=2", id, x, y, w, h);
+    else snprintf(head, sizeof head, "a=t,i=%u,s=%d,v=%d,f=24,q=2", id, w, h);
+    send(t, head, rgb, stride, (size_t)w * 3, h);
+}
+
+void term_image_rgba(struct term *t, unsigned id, const uint8_t *rgba, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    char head[128];
+    snprintf(head, sizeof head, "a=t,i=%u,s=%d,v=%d,f=32,q=2", id, w, h);
+    send(t, head, rgba, (size_t)w * 4, (size_t)w * 4, h);
 }
 
 void term_place(struct term *t, unsigned id, unsigned pid, int col, int row, int X, int Y, int sx, int sy, int sw,

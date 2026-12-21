@@ -42,6 +42,9 @@ struct checkpoint {
     size_t ndots;
 };
 
+/* Columns lo..hi, none when lo > hi. */
+struct span { int64_t lo, hi; };
+
 /* A heatmap: one pixel column per dt, one row per dp. Columns are a ring (column k lives in
  * slot k % w), so time moving on only draws the newest one. It keeps 3x the rows shown, so
  * scrolling up and down moves `view` and redraws nothing. */
@@ -56,10 +59,9 @@ struct heat {
     uint8_t *pix;               /* the same, coloured: hb rows of w RGB pixels */
     uint8_t *comp;              /* what's drawn: pix, best bid/ask lines and trades. Same layout */
     float dot;                  /* trade dot size, px */
-    int64_t dirty_lo, dirty_hi; /* columns comp is out of date for */
+    struct span dirty[2];       /* columns comp is out of date for: going back changes both edges */
     int all_dirty;
-    int16_t *best_row[2];       /* best bid / ask row per slot, -1 when not kept */
-    double *best_px[2];         /* and price, NAN when none */
+    double *best_px[2];         /* best bid / ask per slot, NAN when none */
     int64_t *slot_k;            /* which column each slot holds */
     /* A column starts as a copy of the one before: only rows whose levels changed get summed
      * again. prev is that column's slot, -1 when the next one has to sum every row. */
@@ -105,5 +107,25 @@ const struct dot *heat_dot_at(const struct heat *h, int64_t k, int row);
 /* New colour scale if it's off by enough to see. 1 if it changed (everything got recoloured). */
 int heat_set_ref(struct heat *h, float ref);
 float heat_sample_ref(const struct heat *h);
-/* Bring comp up to date. 0: nothing changed, 1: columns *lo..*hi did, 2: all of it did. */
-int heat_compose(struct heat *h, int64_t *lo, int64_t *hi);
+/* Bring comp up to date. 0: nothing changed, 1: the columns in `what` did, 2: all of it did. */
+int heat_compose(struct heat *h, struct span what[2]);
+
+/* What a screen shows: the price at the top, the time at the right edge, and what a pixel is. */
+struct cam { double top, dp, right, dt; };
+
+/* The best bid and ask and the trades of the columns on screen, to draw them at any zoom:
+ * stretching a picture of them would squash the dots. */
+struct marks {
+    int w;
+    int64_t k, dt;              /* the newest column, ns per column */
+    float dot;
+    double *best[2];            /* w columns, oldest first */
+    struct dot *dots;
+    size_t n, cap;
+};
+void marks_take(struct marks *m, const struct heat *h);
+void marks_free(struct marks *m);
+/* Draw them as c sees them, columns x0..x0+tw of a w x h screen, over RGBA pixels. Leaves out
+ * the time that `but` covers. *lo..*hi grow to the rows drawn on. */
+void marks_draw(const struct marks *m, const struct marks *but, const struct cam *c, int w, int h, int x0, int tw,
+                uint8_t *px, int *lo, int *hi);
