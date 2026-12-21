@@ -38,6 +38,9 @@ int binance_open(struct binance *b, const char *symbol);
 void binance_close(struct binance *b);
 /* Handle one ws message. The events it made are b->ev[0..b->nev). -1: resync failed. */
 int binance_handle(struct binance *b, const char *msg, size_t len);
+/* The book without waiting for something in it to change: for a coin where that takes minutes. One
+ * try. The events are in b->ev like after a message, ts is our own clock. -1: no book. */
+int binance_quiet_book(struct binance *b, int64_t ts);
 /* The book as events: an R, then every level, all SNAPSHOT. */
 size_t binance_snapshot_events(struct binance *b, int64_t ts);
 

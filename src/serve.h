@@ -21,6 +21,7 @@ struct server {
     const char *name, *json;    /* "binance:BTCUSDT", its SymbolInfo */
     uint64_t seq;
     int64_t last_frame;
+    int64_t heard;              /* when the exchange last said anything, for the heartbeats. 0: always just now */
     struct client **c;
     size_t n, cap;
     char *frame;                /* built once, sent to everyone */

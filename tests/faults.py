@@ -343,6 +343,22 @@ async def quiet(c):
     events = c.c.events
     await c.until(lambda: c.c.events > events + 20, 3, "nothing comes")
 
+async def quiet_start(c):
+    """Nothing happens from the moment we connect: we still want the book, and what comes after has to fit."""
+    c.m.paused = True
+    await asyncio.sleep(0.3)
+    books, t = c.c.books, time.monotonic()
+    c.m.each(lambda w: w.close())
+    await c.until(lambda: c.c.books > books, 5, "no book until something changes")
+    await asyncio.sleep(0.5)
+    if n := c.c.wrong(c.m):
+        raise Failed(f"{n} levels wrong")
+    c.m.paused = False
+    events = c.c.events
+    await c.until(lambda: c.c.events > events + 20, 3, "nothing comes")
+    await asyncio.sleep(1)
+    c.calm(c.m.asked, t, 1, "books asked for")
+
 async def lost(c):
     """One message never arrives."""
     t = time.monotonic()
@@ -472,7 +488,7 @@ async def ctrl_c(c):
     c.notes.append(f"quit in {await c.quit(2):.2f} s")
 
 
-FAULTS = [closed, reset, last_ping, goodbye, cut_off, silent, quiet, lost, refused, swallowed, closes, no_answer, no_upgrade, too_many,
+FAULTS = [closed, reset, last_ping, goodbye, cut_off, silent, quiet, quiet_start, lost, refused, swallowed, closes, no_answer, no_upgrade, too_many,
           half_a_book, garbage, old_book, frozen, midnight, full_disk, ctrl_c]
 
 

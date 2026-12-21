@@ -242,7 +242,7 @@ static struct {
     struct server srv;
     struct past past;
     int epfd, connected, backoff, pinged, check_every, checking;
-    int64_t reconnect_at, live_at, heard_at, last_check, last_flush, last_report, report_every, blocked_until;
+    int64_t reconnect_at, live_at, heard_at, book_at, last_check, last_flush, last_report, report_every, blocked_until;
     struct rest_book rb;
     char symbol[32], name[48];
     struct zq_event *snap;
@@ -282,6 +282,7 @@ static void feed_connect(void) {
     z.connected = 1;
     z.pinged = 0;
     z.heard_at = now(CLOCK_MONOTONIC);
+    z.book_at = z.heard_at + SEC;
     fprintf(stderr, "zqd: connected, streaming %s\n", z.symbol);
 }
 
@@ -291,9 +292,10 @@ static void feed_lost(const char *why) {
     feed_retry(why);
 }
 
-/* A dead network says nothing, and neither does a quiet market. Only one of them answers a ping. */
+/* A dead network says nothing, and neither does a quiet market. Only one of them answers a ping.
+ * Clients say there's no data after 5 seconds without an answer. */
 static void feed_check(int64_t t) {
-    if (!z.connected || t - z.heard_at < 5 * SEC) return;
+    if (!z.connected || t - z.heard_at < 3 * SEC) return;
     if (t - z.heard_at > 10 * SEC) feed_lost("Binance went silent");
     else if (!z.pinged && ws_ping(&z.b.ws)) feed_lost("disconnected");
     z.pinged = 1;
@@ -308,10 +310,8 @@ static int keep_past(void) {
     return past_cut(&z.past, ev, n);
 }
 
-static void on_message(const char *m, size_t n) {
-    int64_t t0 = now(CLOCK_MONOTONIC), recv = now(CLOCK_REALTIME);
-    int was_live = z.b.state == LIVE;           /* otherwise it waited on the REST snapshot */
-    if (binance_handle(&z.b, m, n)) { feed_lost("couldn't get the book"); return; }
+/* What came in at t0 is events now: off to the clients, the history and the disk. */
+static void pass_on(int64_t t0, int64_t recv, int was_live) {
     int64_t t1 = now(CLOCK_MONOTONIC);
     serve_events(&z.srv, z.b.ev, z.b.nev, recv);    /* clients first, the disk can wait */
     int64_t t2 = now(CLOCK_MONOTONIC);
@@ -352,6 +352,22 @@ static void on_message(const char *m, size_t n) {
     }
 }
 
+static void on_message(const char *m, size_t n) {
+    int64_t t0 = now(CLOCK_MONOTONIC), recv = now(CLOCK_REALTIME);
+    int was_live = z.b.state == LIVE;           /* otherwise it waited on the REST snapshot */
+    if (binance_handle(&z.b, m, n)) feed_lost("couldn't get the book");
+    else pass_on(t0, recv, was_live);
+}
+
+/* The first change to the book makes us get all of it. On a quiet coin that can take minutes, so
+ * after a second we don't wait for it. One that isn't traded any more never gets a book. */
+static void quiet_book(int64_t t) {
+    if (!z.connected || z.b.state != NEED_SNAPSHOT || t < z.book_at) return;
+    z.book_at = t + 60 * SEC;
+    int64_t recv = now(CLOCK_REALTIME);
+    if (!binance_quiet_book(&z.b, recv)) pass_on(t, recv, 0);
+}
+
 /* Everything Binance has sent, until there's nothing complete left. */
 static void on_feed(void) {
     while (z.connected && !stop) {
@@ -363,6 +379,7 @@ static void on_feed(void) {
         on_message(m, n);
     }
     z.heard_at = now(CLOCK_MONOTONIC);
+    z.srv.heard = now(CLOCK_REALTIME);
     z.pinged = 0;
 }
 
@@ -458,6 +475,7 @@ int main(int argc, char **argv) {
     z.srv.json = json;
     z.srv.snapshot = snapshot;
     z.srv.past = &z.past;
+    z.srv.heard = 1;                            /* never */
     if (serve_open(&z.srv, z.epfd, addr, port)) {
         fprintf(stderr, "zqd: can't serve on %s port %s: %s\n", addr, port, strerror(errno));
         return 1;
@@ -476,6 +494,7 @@ int main(int argc, char **argv) {
         for (int i = 0; i < n; i++)             /* the market first, history can wait */
             if (evs[i].data.ptr == &feed_tag) on_feed();
         feed_check(t);                          /* after reading: we could've been the ones asleep */
+        quiet_book(t);
         for (int i = 0; i < n && !stop; i++)
             if (evs[i].data.ptr != &feed_tag) serve_ready(&z.srv, evs[i].data.ptr, evs[i].events);
         serve_reap(&z.srv);

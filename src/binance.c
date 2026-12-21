@@ -127,32 +127,50 @@ void rest_book_free(struct rest_book *rb) {
     memset(rb, 0, sizeof *rb);
 }
 
+/* 1: it's older than first_U, or empty. */
+static int try_snapshot(struct binance *b, uint64_t first_U) {
+    struct rest_book rb;
+    if (binance_rest_book(b->symbol, &rb)) return -1;
+    if (rb.last_id < first_U || !rb.n[ZQ_BID] || !rb.n[ZQ_ASK]) {
+        rest_book_free(&rb);
+        return 1;
+    }
+    book_clear(&b->book);
+    uint64_t id;
+    for (int s = 0; s < 2; s++)
+        for (size_t i = 0; i < rb.n[s]; i++) book_set(&b->book, s, rb.px[s][i], rb.sz[s][i], &id);
+    b->last_u = rb.last_id;
+    b->floor_bid = rb.px[ZQ_BID][rb.n[ZQ_BID] - 1];
+    b->ceil_ask = rb.px[ZQ_ASK][rb.n[ZQ_ASK] - 1];
+    b->state = SNAPSHOT_PENDING;
+    rest_book_free(&rb);
+    return 0;
+}
+
 /* Binance's way: a snapshot that isn't older than the first diff we hold. */
 static int load_snapshot(struct binance *b, uint64_t first_U) {
-    for (int tries = 0; tries < 10; tries++) {
-        struct rest_book rb;
+    for (int tries = 0, r; tries < 10; tries++) {
         if (tries) nanosleep(&(struct timespec){ 0, 300000000 }, NULL);
-        if (binance_rest_book(b->symbol, &rb)) return -1;       /* asking on and on gets us banned */
-        if (rb.last_id < first_U || !rb.n[ZQ_BID] || !rb.n[ZQ_ASK]) {
-            rest_book_free(&rb);
-            continue;
-        }
-        book_clear(&b->book);
-        uint64_t id;
-        for (int s = 0; s < 2; s++)
-            for (size_t i = 0; i < rb.n[s]; i++) book_set(&b->book, s, rb.px[s][i], rb.sz[s][i], &id);
-        b->last_u = rb.last_id;
-        b->floor_bid = rb.px[ZQ_BID][rb.n[ZQ_BID] - 1];
-        b->ceil_ask = rb.px[ZQ_ASK][rb.n[ZQ_ASK] - 1];
-        b->state = SNAPSHOT_PENDING;
-        rest_book_free(&rb);
-        return 0;
+        if ((r = try_snapshot(b, first_U)) <= 0) return r;      /* asking on and on gets us banned */
     }
     return -1;
 }
 
 size_t binance_snapshot_events(struct binance *b, int64_t ts) {
     return book_events(&b->book, ts, &b->ev, &b->nev, &b->ev_cap);
+}
+
+/* Diffs that are already on their way are either in it (dropped) or go on from it, like after any. */
+int binance_quiet_book(struct binance *b, int64_t ts) {
+    b->nev = 0;
+    b->ntouched[0] = b->ntouched[1] = 0;
+    if (try_snapshot(b, 0)) return -1;
+    binance_snapshot_events(b, ts);
+    b->state = LIVE;
+    b->kind = MSG_DEPTH;
+    b->first_u = b->final_u = b->last_u;
+    b->exch_ts = b->last_ts = ts;
+    return 0;
 }
 
 struct apply_ctx { struct binance *b; int64_t ts; };

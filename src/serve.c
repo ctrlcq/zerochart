@@ -300,7 +300,7 @@ void serve_events(struct server *s, const struct zq_event *ev, size_t n, int64_t
 void serve_tick(struct server *s, int64_t now_mono) {
     if (now_mono - s->last_frame < 1000000000) return;
     s->last_frame = now_mono;
-    size_t len = build(s, ZQ_HEARTBEAT, 0, NULL, 0, now(CLOCK_REALTIME));
+    size_t len = build(s, ZQ_HEARTBEAT, 0, NULL, 0, s->heard ? s->heard : now(CLOCK_REALTIME));
     for (size_t i = 0; i < s->n; i++)
         if (s->c[i]->subscribed && !s->c[i]->seg) send_to(s, s->c[i], s->frame, len);
 }
