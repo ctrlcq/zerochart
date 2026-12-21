@@ -28,6 +28,48 @@ static int setup(struct heat *h, const struct zq_data *d, int64_t dt, double dp)
     return 0;
 }
 
+/* Coins that cost 40 ticks or 800 million, with the first level of the book miles from the price and
+ * a trade before there's anything to draw. Then the best ones go, and the next is far away. */
+static int odd_books(void) {
+    static const struct { double tick, bid, ask, far, next; } c[] = {
+        { 1e-8, 39e-8, 40e-8, 400e-8, 20e-8 },      { 0.01, 0.27, 0.28, 3, 0.01 },
+        { 0.0001, 0.6711, 0.6714, 2.4, 0.2 },       { 0.01, 45000.01, 45000.02, 150000, 0.01 },
+        { 1, 831221973, 831457217, 900000000, 790000000 },
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof c / sizeof *c; i++) {
+        int64_t s = 1000000000, at = 1000 * s;
+        const struct zq_event ev[] = {
+            zq_ev(at, ZQ_R, ZQ_NONE, NAN, 0, 0, ZQ_SNAPSHOT | ZQ_MORE),
+            zq_ev(at, ZQ_A, ZQ_ASK, c[i].far, 1, 1, ZQ_SNAPSHOT | ZQ_MORE),
+            zq_ev(at, ZQ_A, ZQ_BID, c[i].next, 2, 2, ZQ_SNAPSHOT | ZQ_MORE),
+            zq_ev(at, ZQ_A, ZQ_ASK, c[i].ask, 3, 3, ZQ_SNAPSHOT | ZQ_MORE),
+            zq_ev(at, ZQ_A, ZQ_BID, c[i].bid, 4, 4, ZQ_SNAPSHOT),
+            zq_ev(at + s, ZQ_T, ZQ_BID, c[i].ask, 1, 0, 0),
+            zq_ev(at + 2 * s, ZQ_C, ZQ_BID, c[i].bid, 0, 4, ZQ_MORE),
+            zq_ev(at + 2 * s, ZQ_C, ZQ_ASK, c[i].ask, 0, 3, 0),
+        };
+        struct tape t = { .ev = ev, .n = sizeof ev / sizeof *ev };
+        struct heat h;
+        struct span what[2];
+        heat_init(&h, c[i].tick);
+        if (heat_resize(&h, 300, 200)) return 1;
+        heat_goto(&h, &t, 6, (at + s) / h.dt);
+        heat_compose(&h, what);                 /* no price range yet, like zc's first frame */
+        double mid = heat_mid(&h), want = (c[i].bid + c[i].ask) / 2;
+        heat_zoom(&h, c[i].far / h.h);          /* all of it: 3 screens are kept */
+        heat_center(&h, mid);
+        heat_rebuild(&h, &t, t.n, (at + 2 * s) / h.dt);
+        double after = heat_mid(&h), then = (c[i].next + c[i].far) / 2, sum = 0;
+        for (int b = 0; b < h.nb; b++) sum += h.cell[h.k % h.w * h.hb + b];
+        if (fabs(mid - want) > c[i].tick / 4 || fabs(after - then) > c[i].tick / 4 || fabs(sum - 3) > 1e-6)
+            printf("odd book %zu: middle %g, not %g, then %g, not %g, %g in it, not 3\n", i, mid, want, after, then, sum), bad++;
+        heat_free(&h);
+    }
+    printf("odd books: %d wrong\n", bad);
+    return bad;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: heatcheck file.zq [jumps]\n");
@@ -222,6 +264,7 @@ int main(int argc, char **argv) {
         bad += waitpid(pid[z], &st, 0) < 0 || st;
     }
     free(ev);
+    bad += odd_books();
     puts(bad ? "heatcheck: FAILED" : "heatcheck: ok");
     return bad != 0;
 }

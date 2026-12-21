@@ -21,8 +21,9 @@ struct ladder {
     int64_t n;
     float *size[2];             /* by side */
     uint64_t *has[2];           /* a bit per slot that isn't 0: there are millions, mostly empty */
+    uint64_t *some;             /* a bit per word of `has` that ever had one, either side */
     int64_t best[2];           /* slot of the best bid (-1: none) and best ask (n: none) */
-    int64_t lo, hi;             /* every level ever set is in here, so clearing is short */
+    int64_t lo, hi;             /* every level ever set is in here */
 };
 
 /* A trade off the tape, and how much was trading around then. */

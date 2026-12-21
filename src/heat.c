@@ -40,19 +40,27 @@ void tape_trim(struct tape *t, size_t n) {
 
 static int64_t tick_of(const struct ladder *l, double price) { return llround(price / l->tick); }
 
-static void ladder_free(struct ladder *l) {
-    for (int s = 0; s < 2; s++) free(l->size[s]), free(l->has[s]);
+/* Sizes and bits of both sides, all in one piece. */
+static size_t ladder_bytes(int64_t n) {
+    return 2 * ((size_t)n * sizeof(float) + ((size_t)n / 64 + 1) * 8) + ((size_t)n / 4096 + 1) * 8;
 }
 
-/* An empty one. -1: out of memory */
+static void ladder_free(struct ladder *l) {
+    if (l->n) munmap(l->size[0], ladder_bytes(l->n));
+    l->n = 0;
+}
+
+/* An empty one. -1: out of memory. Only pages with a level on them take any: that's a few MB of
+ * hundreds, as long as they're small ones. */
 static int ladder_make(struct ladder *l, double tick, int64_t base, int64_t n) {
     ladder_free(l);
     *l = (struct ladder){ .tick = tick };
-    for (int s = 0; s < 2; s++) {
-        l->size[s] = calloc((size_t)n, sizeof(float));
-        l->has[s] = calloc((size_t)n / 64 + 1, 8);
-        if (!l->size[s] || !l->has[s]) return -1;
-    }
+    float *p = mmap(NULL, ladder_bytes(n), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) return -1;
+    madvise(p, ladder_bytes(n), MADV_NOHUGEPAGE);
+    uint64_t *bits = (uint64_t *)(void *)(p + 2 * n);
+    for (int s = 0; s < 2; s++) l->size[s] = p + s * n, l->has[s] = bits + s * (n / 64 + 1);
+    l->some = bits + 2 * (n / 64 + 1);
     l->n = n;
     l->base = base;
     l->best[0] = -1;
@@ -62,12 +70,24 @@ static int ladder_make(struct ladder *l, double tick, int64_t base, int64_t n) {
     return 0;
 }
 
-/* Placed on the first price seen: ±25% around it, deeper levels don't show anyway. */
+/* From 0 to 4 times the price: coins do that in a day. If it's hundreds of millions of ticks, as
+ * much of it as fits around the price. */
 static int ladder_place(struct ladder *l, double price) {
-    int64_t n = (int64_t)(0.5 * price / l->tick);
-    if (n < 4096) n = 4096;
-    if (n > 1 << 22) n = 1 << 22;
-    return ladder_make(l, l->tick, tick_of(l, price) - n / 2, n);
+    int64_t mid = tick_of(l, price), n = mid > 1 << 26 ? 1 << 28 : mid < 1024 ? 4096 : mid * 4;
+    return ladder_make(l, l->tick, mid > n / 2 ? mid - n / 2 : 0, n);
+}
+
+/* The price in the message at event i. A book comes in any order, and its first level can be miles
+ * away from where it trades. */
+static double price_in(const struct tape *t, size_t i) {
+    double bid = 0, ask = INFINITY;
+    do {
+        const struct zq_event *e = &t->ev[i];
+        if (zq_action(e) > ZQ_M || !(e->size > 0)) continue;
+        if (zq_side(e) == ZQ_BID) bid = fmax(bid, e->price);
+        else ask = fmin(ask, e->price);
+    } while (zq_flags(&t->ev[i]) & ZQ_MORE && ++i < t->n);
+    return bid > 0 && ask < INFINITY ? (bid + ask) / 2 : bid > 0 ? bid : ask;
 }
 
 /* The same slots as another. */
@@ -75,13 +95,26 @@ static int ladder_like(struct ladder *l, const struct ladder *o) {
     return l->n == o->n && l->base == o->base ? 0 : ladder_make(l, o->tick, o->base, o->n);
 }
 
+/* The first word of `has` from w on that can have a level in it. -1: that was the last. */
+static inline int64_t next_word(const struct ladder *l, int64_t w) {
+    if (w > l->hi >> 6) return -1;
+    int64_t i = w >> 6;
+    uint64_t b = l->some[i] & ~0ull << (w & 63);
+    while (!b) {
+        if (++i > l->hi >> 12) return -1;
+        b = l->some[i];
+    }
+    return i * 64 + __builtin_ctzll(b);
+}
+
 static void ladder_clear(struct ladder *l) {
     if (!l->n) return;
-    for (int s = 0; s < 2; s++)
-        for (int64_t w = l->lo >> 6; w <= l->hi >> 6; w++) {
+    for (int64_t w = next_word(l, l->lo >> 6); w >= 0; w = next_word(l, w + 1))
+        for (int s = 0; s < 2; s++) {
             for (uint64_t b = l->has[s][w]; b; b &= b - 1) l->size[s][w * 64 + __builtin_ctzll(b)] = 0;
             l->has[s][w] = 0;
         }
+    for (int64_t i = l->lo >> 12; i <= l->hi >> 12; i++) l->some[i] = 0;
     l->best[0] = -1;
     l->best[1] = l->n;
     l->lo = l->n;
@@ -91,12 +124,13 @@ static void ladder_clear(struct ladder *l) {
 static void ladder_put(struct ladder *l, int side, int64_t i, float size) {
     uint64_t *w = &l->has[side][i >> 6], bit = 1ull << (i & 63);
     l->size[side][i] = size;
-    *w = size != 0 ? *w | bit : *w & ~bit;
+    if (size == 0) { *w &= ~bit; return; }
+    *w |= bit;
+    l->some[i >> 12] |= 1ull << (i >> 6 & 63);
 }
 
 /* Returns the slot it set, -1 if none. */
 static int64_t ladder_set(struct ladder *l, int side, double price, float size) {
-    if (!l->n && ladder_place(l, price)) return -1;
     int64_t i = tick_of(l, price) - l->base;
     if (i < 0 || i >= l->n) return -1;
     ladder_put(l, side, i, size);
@@ -104,13 +138,17 @@ static int64_t ladder_set(struct ladder *l, int side, double price, float size) 
         if (i < l->lo) l->lo = i;
         if (i > l->hi) l->hi = i;
     }
-    int64_t *b = &l->best[side];
+    int64_t *b = &l->best[side];                /* gone: the next one, 64 slots at a time where there's nothing */
+    const uint64_t *has = l->has[side];
     if (side == ZQ_BID) {
         if (size > 0 && i > *b) *b = i;
-        else if (size == 0 && i == *b) while (*b >= 0 && l->size[0][*b] == 0) --*b;
+        else if (size == 0 && i == *b)
+            while (*b >= 0 && l->size[0][*b] == 0) *b = has[*b >> 6] ? *b - 1 : (*b & ~63) - 1;
     } else {
         if (size > 0 && i < *b) *b = i;
-        else if (size == 0 && i == *b) while (*b < l->n && l->size[1][*b] == 0) ++*b;
+        else if (size == 0 && i == *b)
+            while (*b < l->n && l->size[1][*b] == 0) *b = has[*b >> 6] ? *b + 1 : (*b | 63) + 1;
+        if (*b > l->n) *b = l->n;
     }
     return i;
 }
@@ -350,6 +388,9 @@ void heat_zoom(struct heat *h, double dp) {
  * one before. */
 static double row_at(double top, double dp, double price) { return floor((top - price) / dp + 1e-6); }
 
+/* As an int. Way off the picture it can be more than fits in one: BTCIDR costs 800 million ticks. */
+static int row_near(double top, double dp, double price) { return (int)fmax(fmin(row_at(top, dp, price), 1e6), -1e6); }
+
 /* Ladder slot i changed: so did its band. Past a quarter of them, summing them all is as quick. */
 static void touch(struct heat *h, int64_t i) {
     if (h->prev < 0) return;
@@ -364,11 +405,19 @@ static void touch(struct heat *h, int64_t i) {
  * use this, so they add in the same order and come out the same. */
 static float band_sum(const struct ladder *l, int64_t b, int64_t m) {
     int64_t a = b - m, e = b < l->n ? b : l->n, i = a < 0 ? 0 : a;
-    float acc[8] = { 0 };
-    for (; i + 8 <= e; i += 8)
-        for (int j = 0; j < 8; j++) acc[j] += l->size[0][i + j] + l->size[1][i + j];
-    float sum = 0;
-    for (; i < e; i++) sum += l->size[0][i] + l->size[1][i];
+    float acc[8] = { 0 }, sum = 0;
+    while (i < e) {
+        int64_t to = e;
+        if (m >= 64) {                          /* zoomed out: most of it is empty */
+            int64_t w = next_word(l, i >> 6);
+            if (w < 0 || w * 64 >= e) break;
+            if (w > i >> 6) i = w * 64;
+            if (w * 64 + 64 < e) to = w * 64 + 64;
+        }
+        for (; i + 8 <= to; i += 8)
+            for (int j = 0; j < 8; j++) acc[j] += l->size[0][i + j] + l->size[1][i + j];
+        for (; i < to; i++) sum += l->size[0][i] + l->size[1][i];
+    }
     for (int j = 0; j < 8; j++) sum += acc[j];
     return sum;
 }
@@ -573,12 +622,12 @@ static void checkpoint(struct heat *h) {
     c->clock = h->clock;
     for (int s = 0; s < 2 && l->n; s++) {
         size_t n = 0;
-        for (int64_t w = l->lo >> 6; w <= l->hi >> 6; w++)
-            if (l->has[s][w]) n += (size_t)__builtin_popcountll(l->has[s][w]);
+        for (int64_t w = next_word(l, l->lo >> 6); w >= 0; w = next_word(l, w + 1))
+            n += (size_t)__builtin_popcountll(l->has[s][w]);
         c->at[s] = malloc((n ? n : 1) * sizeof(int32_t));
         c->size[s] = malloc((n ? n : 1) * sizeof(float));
         if (!c->at[s] || !c->size[s]) return;
-        for (int64_t w = l->lo >> 6; w <= l->hi >> 6; w++)
+        for (int64_t w = next_word(l, l->lo >> 6); w >= 0; w = next_word(l, w + 1))
             for (uint64_t b = l->has[s][w]; b; b &= b - 1) {
                 int64_t i = w * 64 + __builtin_ctzll(b);
                 c->at[s][c->n[s]] = (int32_t)i;
@@ -662,6 +711,8 @@ static int apply(struct heat *h, const struct tape *t, size_t n, int64_t end, in
         }
         if (a == ZQ_R) ladder_clear(&h->book), forget(h);
         else if (a == ZQ_A || a == ZQ_M || a == ZQ_C) {
+            double mid = h->book.n ? 0 : price_in(t, h->cursor);
+            if (mid > 0 && mid < INFINITY) ladder_place(&h->book, mid);
             int64_t i = ladder_set(&h->book, zq_side(e), e->price, a == ZQ_C ? 0 : (float)e->size);
             if (i >= 0) touch(h, i);
         }
@@ -1002,7 +1053,7 @@ static void overlay(struct heat *h, int64_t k) {
     }
     for (size_t i = lo; i < h->ndots && h->dots[i].cell <= to; i++) {
         const struct dot *d = &h->dots[i];
-        dot_column(d, dot_radius(h->dot, d), (int)(k - d->col), (int)row_at(h->top, h->dp, d->price), h->hb, col, stride,
+        dot_column(d, dot_radius(h->dot, d), (int)(k - d->col), row_near(h->top, h->dp, d->price), h->hb, col, stride,
                    blend);
     }
 }
@@ -1121,7 +1172,7 @@ void marks_draw(const struct marks *m, const struct marks *but, const struct cam
         if ((double)d->cell * cell > to) break;
         if (covers(but, t)) continue;
         float r = dot_radius(m->dot, d);
-        int R = (int)ceilf(r + 1), Y = (int)row_at(c->top, c->dp, d->price);
+        int R = (int)ceilf(r + 1), Y = row_near(c->top, c->dp, d->price);
         if (Y + R < 0 || Y - R >= h || x + R < 0 || x - R >= tw) continue;
         for (int i = x - R < 0 ? 0 : x - R; i <= x + R && i < tw; i++)
             dot_column(d, r, i - x, Y, h, px + i * 4, stride, blend4);

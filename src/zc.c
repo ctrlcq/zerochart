@@ -60,12 +60,12 @@ static void rect(uint8_t *px, int cw, int ch, int x, int y, int w, int h, const 
         for (int X = x < 0 ? 0 : x; X < x + w && X < cw; X++) memcpy(px + ((size_t)Y * cw + X) * 3, c, 3);
 }
 
-/* 1, 2, 2.5, 5 times a power of ten: the first that leaves `gap` pixels between labels. */
+/* 1, 2, 2.5, 5 times a power of ten: the first that leaves `gap` pixels between labels. Whole ticks. */
 static double nice_step(double dp, double gap, double tick) {
     for (double p = tick; p < 1e12; p *= 10) {
         static const double m[] = { 1, 2, 2.5, 5 };
         for (int i = 0; i < 4; i++)
-            if (p * m[i] / dp >= gap) return p * m[i];
+            if (p * m[i] / dp >= gap && (i != 2 || p > tick)) return p * m[i];
     }
     return 1;
 }
@@ -217,7 +217,7 @@ static struct {
     int contrast;               /* steps from the usual */
     int64_t sec;                /* the clock */
     int help, help_on;          /* the window with the keys: wanted, and on screen */
-    int64_t ref_at, drawn_at, stats_at, began;  /* began: this frame, all the work for it included */
+    int64_t started, ref_at, drawn_at, stats_at, began;  /* began: this frame, all the work for it included */
     struct win frame_w, screen_w, exch_w;
 
     /* live */
@@ -302,7 +302,9 @@ static void fit(int force) {
     if (!h->top || !heat_range(h, &lo, &hi)) return;
     double range = hi - lo;
     int big = range > 0.9 * h->h * h->dp;
-    double want = dp_snap(fmax(range / (big && !force ? 0.7 : 0.8) / h->h, h->book.tick));
+    /* no closer than a tick a row, but some coins only cost 40 ticks: for them 2%, or 40 ticks */
+    double closest = fmin(h->book.tick, fmax(0.02 * hi, 40 * h->book.tick) / h->h);
+    double want = dp_snap(fmax(range / (big && !force ? 0.7 : 0.8) / h->h, closest));
     double top = h->top - z.vt * h->dp, r_hi = (top - hi) / h->dp, r_lo = (top - lo) / h->dp;
     int small = range < 0.4 * h->h * h->dp && want < h->dp;
     int off = r_hi < 0.05 * h->h || r_lo > 0.95 * h->h;
@@ -398,7 +400,11 @@ static void history_from(int64_t ts) {
 static void frame(const struct zq_frame *f, const char *p) {
     if (f->type == ZQ_SYMBOL) set_symbol(p, f->count);
     if (f->type == ZQ_ERROR) snprintf(z.note, sizeof z.note, "relay: %.*s", (int)(f->count > 100 ? 100 : f->count), p);
-    if (f->type == ZQ_HEARTBEAT) loaded();
+    if (f->type == ZQ_HEARTBEAT) {              /* quiet, but the exchange is there? By the relay's clock, not ours */
+        int64_t heard = now(CLOCK_REALTIME) - (f->ts_send - f->ts_recv);
+        if (z.last_arrival && heard > z.last_arrival) z.last_arrival = heard;
+        loaded();
+    }
     int old = f->type == ZQ_HISTORY;
     if ((f->type != ZQ_EVENTS && !old) || !f->count) return;
     struct zq_event first;
@@ -1291,14 +1297,19 @@ static void status(struct term *t) {
         }
         if (z.fit) strcat(where, ", fit");
         if (z.contrast) snprintf(where + strlen(where), sizeof where - strlen(where), ", contrast %+d", z.contrast);
-        if (z.replay)
+        if (!z.h.top)
+            snprintf(z.stats, sizeof z.stats, "waiting for the book");
+        else if (z.replay)
             snprintf(z.stats, sizeof z.stats, "replay %gx%s%s%s%s a column%sframe %s%s, worst %s", z.speed,
                      z.paused ? (z.upto == z.tape.n ? ", end" : ", paused") : "", where, sep, col, sep, fmt_ns(frame, c), fps,
                      fmt_ns(win_max(&z.frame_w), d));
-        else
-            snprintf(z.stats, sizeof z.stats, "%s%s%sexchange to screen %s%srelay to screen %s%s%s a column%sframe %s%s, worst %s",
-                     feed, where, sep, fmt_ns(win_p50(&z.exch_w), a), sep, fmt_ns(win_p50(&z.screen_w), b), sep, col, sep,
+        else {
+            char lag[160] = "";               /* only once something came in live */
+            if (z.exch_w.n) snprintf(lag, sizeof lag, "%sexchange to screen %s%srelay to screen %s", sep,
+                                     fmt_ns(win_p50(&z.exch_w), a), sep, fmt_ns(win_p50(&z.screen_w), b));
+            snprintf(z.stats, sizeof z.stats, "%s%s%s%s%s a column%sframe %s%s, worst %s", feed, where, lag, sep, col, sep,
                      fmt_ns(frame, c), fps, fmt_ns(win_max(&z.frame_w), d));
+        }
         z.stats_at = n0;
     }
     /* Too narrow for all of it: the last numbers go, one at a time, not half of one. */
@@ -1317,6 +1328,14 @@ static void status(struct term *t) {
     if (!strcmp(s, z.bar)) return;
     strcpy(z.bar, s);
     term_printf(t, "%s", s);
+}
+
+/* No book yet, or ever: a coin that isn't traded any more has none. Say so, unless zc just started. */
+static void draw_nothing(int64_t t) {
+    if (!z.dirty || t - z.started < 500 * MS) return;
+    status(&z.t);
+    term_flush(&z.t);
+    z.dirty = 0;
 }
 
 static void draw(void) {
@@ -1371,7 +1390,7 @@ static void zoom_time(int out, double x) {
 
 static void zoom_price(int out, double y) {
     double price = z.h.top - (z.h.view + y) * z.h.dp, dp = dp_step(z.h.dp, out);
-    if (dp == z.h.dp) return;
+    if (dp == z.h.dp || (out && dp * z.h.h > 4 * heat_mid(&z.h))) return;     /* that's all of the book */
     heat_zoom(&z.h, dp);
     z.fit = 0;
     center(price);
@@ -1694,8 +1713,7 @@ int main(int argc, char **argv) {
     sa.sa_handler = on_quit;
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
-    snprintf(z.note, sizeof z.note, z.replay ? "" : "waiting for the book");
-    z.wall = now(CLOCK_MONOTONIC);
+    z.wall = z.started = now(CLOCK_MONOTONIC);
     if (z.replay && z.tape.n) z.vnow = z.tape.ev[0].ts + (int64_t)(at * 1e9);
 
     int64_t ran = 0;
@@ -1740,7 +1758,7 @@ int main(int argc, char **argv) {
 
         int64_t sec = (z.replay ? z.vnow : now(CLOCK_REALTIME)) / (1000 * MS);
         if (sec != z.sec) z.sec = sec, z.dirty = 1;
-        if (!clock) continue;
+        if (!clock) { draw_nothing(t); continue; }
         if (z.frame_w.n == 1 && t - z.stats_at > 1000 * MS) z.dirty = 1;    /* standing still: how long that took */
         navigate((t - z.nav_at) / 1e9, clock / z.h.dt);
         z.nav_at = t;
@@ -1757,7 +1775,8 @@ int main(int argc, char **argv) {
             z.ref_at = t;
             if (heat_set_ref(&z.h, heat_sample_ref(&z.h))) z.dirty = 1;
         }
-        if (!z.h.top || z.refit) continue;      /* just opened: the first picture is the fitted one */
+        if (!z.h.top) { draw_nothing(t); continue; }
+        if (z.refit) continue;                  /* just opened: the first picture is the fitted one */
         if (z.dirty) draw();
     }
     if (z.t.gfx) gfx_forget_all();
