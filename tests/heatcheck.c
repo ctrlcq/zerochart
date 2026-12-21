@@ -1,11 +1,14 @@
 /* Jump back and forth through a .zq and check every frame against one drawn from scratch.
  * Going back starts from a checkpoint and keeps the columns still on screen, so this is
- * where it'd go subtly wrong.
+ * where it'd go subtly wrong. Halfway it also loses the start of its tape, and later the end,
+ * which it gets back: what zc does when it's been open for hours, and when it reconnects.
  *
  * usage: tests/heatcheck file.zq [jumps] */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "../src/heat.h"
 
@@ -40,7 +43,12 @@ int main(int argc, char **argv) {
     };
     struct tape t = { .ev = d.events, .n = d.count };
     srand(1);
+    pid_t pid[sizeof cases / sizeof *cases];
     for (size_t z = 0; z < sizeof cases / sizeof *cases; z++) {
+        if ((pid[z] = fork())) continue;        /* all of them at once */
+        struct tape own = { 0 };                /* a's copy, which loses and regains parts */
+        size_t lost = 0;
+        if (tape_add(&own, d.events, d.count)) return 1;
         int64_t dt = cases[z].dt;
         struct heat a, b;                      /* a jumps around, b is drawn from scratch */
         setup(&a, &d, cases[z].dt, cases[z].dp);
@@ -49,13 +57,27 @@ int main(int argc, char **argv) {
         b.view = a.view;
         int64_t lo = d.events[0].ts / dt + 10, hi = d.events[d.count - 1].ts / dt;
         int64_t prev = (lo + hi) / 2, x0, y0;
-        heat_rebuild(&a, &t, t.n, prev);
+        heat_rebuild(&a, &own, own.n, prev);
         heat_compose(&a, &x0, &y0);
         b.ref = a.ref;
         b.ref_dp = a.ref_dp;
         uint8_t *m = malloc((size_t)a.w * a.hb * 3);
         memcpy(m, a.comp, (size_t)a.w * a.hb * 3);
         for (int i = 0; i < jumps; i++) {
+            if (i == jumps / 2 && (lost = heat_trim(&a, own.n / 2))) {
+                tape_trim(&own, lost);
+                int64_t first = a.cp[0].clock / dt + a.w + 20;      /* from here on nothing on screen is lost */
+                if (first < hi) lo = first;
+                if (prev < lo) prev = lo;
+                heat_rebuild(&a, &own, own.n, prev);
+            }
+            if (i == jumps * 3 / 4) {
+                size_t n = own.n - own.n / 3;
+                own.n = n;
+                heat_cut(&a, n);
+                tape_add(&own, d.events + lost + n, d.count - lost - n);
+                heat_rebuild(&a, &own, own.n, prev);
+            }
             int64_t end;
             switch (rand() % 3) {                 /* small steps both ways, and big jumps */
             case 0: end = a.k - 1 - rand() % 40; break;
@@ -65,8 +87,8 @@ int main(int argc, char **argv) {
             if (end < lo) end = lo;
             if (end > hi) end = hi;
             int64_t x, y;
-            if (rand() % 2) heat_goto(&a, &t, t.n, end + (rand() % 2 ? 1 : -1) * (1 + rand() % 30));
-            heat_goto(&a, &t, t.n, end);        /* sometimes twice before a frame, like zc gliding */
+            if (rand() % 2) heat_goto(&a, &own, own.n, end + (rand() % 2 ? 1 : -1) * (1 + rand() % 30));
+            heat_goto(&a, &own, own.n, end);       /* sometimes twice before a frame, like zc gliding */
             int what = heat_compose(&a, &x, &y);
             size_t n = (size_t)a.w * a.hb * 3, diff = 0, stride = (size_t)a.w * 3;
             if (what == 2) memcpy(m, a.comp, n);  /* the terminal's copy: only what zc would send */
@@ -79,6 +101,10 @@ int main(int argc, char **argv) {
                 heat_compose(&a, &x, &y);
                 memcpy(m, a.comp, n);
             }
+            /* Not the leftmost column: its best bid/ask line joins the column before, and from
+             * scratch there isn't one. */
+            size_t left = (size_t)((a.k + 1) % a.w);
+            for (int r = 0; r < a.hb; r++) memcpy(m + r * stride + left * 3, b.comp + r * stride + left * 3, 3);
             for (size_t j = 0; j < n; j++) diff += m[j] != b.comp[j];
             if (diff || a.k != b.k || heat_mid(&a) != heat_mid(&b)) {
                 if (bad < 5) {
@@ -98,11 +124,16 @@ int main(int argc, char **argv) {
             }
             prev = end;
         }
-        printf("dt %4lld ms, %5.3f a row: %d jumps, %zu checkpoints, %d wrong so far\n", (long long)(dt / 1000000),
-               cases[z].dp, jumps, a.ncp, bad);
+        printf("dt %4lld ms, %5.3f a row: %d jumps, %zu checkpoints, %zu events trimmed, %d wrong\n",
+               (long long)(dt / 1000000), cases[z].dp, jumps, a.ncp, lost, bad);
         heat_free(&a);
         heat_free(&b);
         free(m);
+        return bad != 0;
+    }
+    for (size_t z = 0; z < sizeof cases / sizeof *cases; z++) {
+        int st;
+        bad += waitpid(pid[z], &st, 0) < 0 || st;
     }
     puts(bad ? "heatcheck: FAILED" : "heatcheck: ok");
     return bad != 0;

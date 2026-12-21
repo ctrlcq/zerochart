@@ -7,10 +7,12 @@
 /* Every event zc has, in the order it got them. A file's events are used in place. */
 struct tape {
     const struct zq_event *ev;
-    struct zq_event *own;       /* live: grows */
+    struct zq_event *own;       /* live: grows at the end, drops off the start */
     size_t n, cap;
 };
 int tape_add(struct tape *t, const struct zq_event *ev, size_t n);
+/* Forget the first n. n has to be whole checkpoints, see heat_trim. */
+void tape_trim(struct tape *t, size_t n);
 
 /* The book by tick number: a price range is a slice of memory, which is what drawing wants. */
 struct ladder {
@@ -18,7 +20,8 @@ struct ladder {
     int64_t base;               /* tick number of slot 0 */
     int64_t n;
     float *size[2];             /* by side */
-    int64_t best[2];            /* slot of the best bid (-1: none) and best ask (n: none) */
+    uint64_t *has[2];           /* a bit per slot that isn't 0: there are millions, mostly empty */
+    int64_t best[2];           /* slot of the best bid (-1: none) and best ask (n: none) */
     int64_t lo, hi;             /* every level ever set is in here, so clearing is short */
 };
 
@@ -35,6 +38,8 @@ struct checkpoint {
     size_t n[2];
     int32_t *at[2];             /* nonzero levels: slot and size, by side */
     float *size[2];
+    struct dot *dots;           /* the column it's in the middle of: trades still add to these */
+    size_t ndots;
 };
 
 /* A heatmap: one pixel column per dt, one row per dp. Columns are a ring (column k lives in
@@ -83,6 +88,11 @@ int heat_resize(struct heat *h, int w, int rows);
 int heat_goto(struct heat *h, const struct tape *t, size_t n, int64_t end);
 /* The same from scratch: after zooming, or when the price leaves the rows kept. */
 void heat_rebuild(struct heat *h, const struct tape *t, size_t n, int64_t end);
+/* The tape is about to lose its start: up to `most` events. How many it can lose, which ends
+ * at a checkpoint, so that one is where it all starts now. tape_trim them right after. */
+size_t heat_trim(struct heat *h, size_t most);
+/* The tape is about to change from event n on. Needs a rebuild. */
+void heat_cut(struct heat *h, size_t n);
 /* Keep `price` in the middle of what's kept, view in the middle of that. Needs a rebuild. */
 void heat_center(struct heat *h, double price);
 double heat_mid(const struct heat *h);

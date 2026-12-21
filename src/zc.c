@@ -173,7 +173,7 @@ static struct {
 
     /* live */
     const char *host, *port, *symbol;
-    int fd, synced;
+    int fd, synced, loading;    /* loading: getting history, not drawing yet */
     char *buf;
     size_t len, cap;
     uint64_t seq;
@@ -289,11 +289,21 @@ static int dial(void) {
     if (fd < 0) return -1;
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    /* all the history it has, or after losing it, what we missed (the clocks can be a bit off) */
+    long long secs = z.last_ts ? (now(CLOCK_REALTIME) - z.last_ts) / 1000000000 + 10 : 1000000;
     char sub[160];
-    int n = snprintf(sub, sizeof sub, "{\"op\": \"sub\", \"symbols\": [\"%s\"]}\n", z.symbol);
+    int n = snprintf(sub, sizeof sub, "{\"op\": \"sub\", \"symbols\": [\"%s\"], \"history\": %lld}\n", z.symbol, secs);
     if (write(fd, sub, n) != n) { close(fd); return -1; }
     fcntl(fd, F_SETFL, O_NONBLOCK);
     return fd;
+}
+
+/* The history is in: show it. The heatmap may hold columns from before it, so it starts over. */
+static void loaded(void) {
+    if (!z.loading) return;
+    z.loading = 0;
+    z.rebuild = z.h.top != 0;
+    z.dirty = 1;
 }
 
 static void lost(const char *why) {
@@ -304,44 +314,52 @@ static void lost(const char *why) {
     z.retry_at = now(CLOCK_MONOTONIC) + 1000 * MS;
     snprintf(z.note, sizeof z.note, "%s, reconnecting", why);
     z.dirty = 1;
+    loaded();
+}
+
+/* History starts with the full book at some point. After a reconnect that's before we lost the
+ * relay, so it replaces the end of the tape, and the hole's gone. */
+static void history_from(int64_t ts) {
+    size_t n = z.tape.n;
+    while (n && z.tape.ev[n - 1].ts >= ts) n--;
+    z.tape.n = n;
+    heat_cut(&z.h, n);
+    z.loading = 1;
 }
 
 static void frame(const struct zq_frame *f, const char *p) {
     if (f->type == ZQ_SYMBOL) set_symbol(p, f->count);
     if (f->type == ZQ_ERROR) snprintf(z.note, sizeof z.note, "relay: %.*s", (int)(f->count > 100 ? 100 : f->count), p);
-    if (f->type != ZQ_EVENTS || !f->count) return;
-    const struct zq_event *e = (const struct zq_event *)p;
+    if (f->type == ZQ_HEARTBEAT) loaded();
+    int old = f->type == ZQ_HISTORY;
+    if ((f->type != ZQ_EVENTS && !old) || !f->count) return;
+    struct zq_event first;
+    memcpy(&first, p, sizeof first);
     if (!z.synced) {
-        if (zq_action(e) != ZQ_R) return;
+        if (zq_action(&first) != ZQ_R) return;
+        if (old) history_from(first.ts);
         z.synced = 1;
         z.note[0] = 0;
-    } else if (f->seq != z.seq + 1) {
+    } else if (!old && f->seq != z.seq + 1) {
         lost("missed a frame");
         return;
     }
     z.seq = f->seq;
-    tape_add(&z.tape, e, f->count);
+    if (tape_add(&z.tape, (const struct zq_event *)p, f->count)) { lost("out of memory"); return; }
+    const struct zq_event *e = z.tape.ev + z.tape.n - f->count;     /* p may not be aligned */
     for (uint32_t i = 0; i < f->count; i++)
         if (e[i].ts > z.last_ts) z.last_ts = e[i].ts;
     z.last_arrival = now(CLOCK_REALTIME);
-    if (!z.pending_recv && !(zq_flags(e) & ZQ_SNAPSHOT)) {     /* the oldest frame not on screen yet */
+    if (!old || z.last_arrival - z.last_ts < 1000 * MS) loaded();       /* live, or as good as */
+    if (!old && !z.pending_recv && !(zq_flags(e) & ZQ_SNAPSHOT)) {      /* the oldest frame not on screen yet */
         z.pending_recv = f->ts_recv;
         z.pending_exch = e[f->count - 1].ts;
     }
     z.dirty = 1;
 }
 
-static void live_read(void) {
-    for (;;) {
-        if (z.cap - z.len < 1 << 16) {
-            z.cap = z.cap ? z.cap * 2 : 1 << 20;
-            z.buf = realloc(z.buf, z.cap);
-        }
-        ssize_t r = recv(z.fd, z.buf + z.len, z.cap - z.len, 0);
-        if (r > 0) { z.len += (size_t)r; continue; }
-        if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) { lost("relay gone"); return; }
-        break;
-    }
+/* Every whole frame in the buffer. */
+static void frames(void) {
     size_t off = 0;
     while (z.len - off >= 32) {
         struct zq_frame f;
@@ -355,6 +373,32 @@ static void live_read(void) {
     }
     memmove(z.buf, z.buf + off, z.len - off);
     z.len -= off;
+}
+
+static void live_read(void) {
+    while (z.fd >= 0) {
+        if (z.cap - z.len < 1 << 16) {
+            z.cap = z.cap ? z.cap * 2 : 1 << 20;
+            z.buf = realloc(z.buf, z.cap);
+        }
+        ssize_t r = recv(z.fd, z.buf + z.len, z.cap - z.len, 0);
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        if (r <= 0) { lost("relay gone"); return; }
+        z.len += (size_t)r;
+        frames();
+    }
+}
+
+/* Leave it open for a week and it still fits in memory: past TAPE_MAX the oldest events go. */
+#define TAPE_MAX ((size_t)8 << 20)              /* 256 MB, about 5 hours of BTCUSDT on a normal day */
+
+static void trim(void) {
+    if (z.replay || z.tape.n <= TAPE_MAX) return;
+    size_t n = heat_trim(&z.h, z.tape.n - TAPE_MAX);
+    tape_trim(&z.tape, n);
+    if (n && !z.live) z.rebuild = 1;            /* could have been looking at those */
+    if (z.tape.n > TAPE_MAX * 3 / 2) z.live = 1;    /* parked in the past for hours: nothing newer has a
+                                                     * checkpoint to start from until it's been drawn */
 }
 
 /* ---- kitty: the terminal keeps the heatmap as strips SW columns wide. A frame sends only
@@ -848,8 +892,8 @@ int main(int argc, char **argv) {
 
     while (!quit) {
         int64_t t = now(CLOCK_MONOTONIC);
-        int moving = z.dirty || z.h.view != lround(z.vt) || z.end != llround(z.et) || z.held[0] || z.held[1] ||
-                     z.held[2] || z.held[3] || (z.replay && !z.paused) || (!z.replay && z.synced);
+        int moving = !z.loading && (z.dirty || z.h.view != lround(z.vt) || z.end != llround(z.et) || z.held[0] ||
+                                    z.held[1] || z.held[2] || z.held[3] || (z.replay ? !z.paused : z.synced));
         int wait = moving ? (int)((z.drawn_at + 4 * MS - t) / MS) : 250;
         struct pollfd p[2] = { { 0, POLLIN, 0 }, { z.fd, POLLIN, 0 } };
         poll(p, z.fd >= 0 ? 2 : 1, wait < 0 ? 0 : wait > 250 ? 250 : wait);
@@ -861,7 +905,8 @@ int main(int argc, char **argv) {
         if (z.fd >= 0 && p[1].revents) live_read();
         t = now(CLOCK_MONOTONIC);
         if (!z.replay && z.fd < 0 && t >= z.retry_at && (z.fd = dial()) < 0) z.retry_at = t + 1000 * MS;
-        if (!z.ready) continue;
+        if (!z.ready || z.loading) continue;
+        trim();
         if (resized) { resized = 0; layout(); z.dirty = 1; }
 
         /* the clock: replay's own, or live's newest event plus however long ago it came */
@@ -883,7 +928,7 @@ int main(int argc, char **argv) {
         z.nav_at = t;
         if (!z.rebuild && heat_goto(&z.h, &z.tape, z.upto, z.end)) z.dirty = 1;
         double mid = heat_mid(&z.h);
-        if (!isnan(mid) && !z.h.top) { fit_price(mid, z.h.h); layout(); }
+        if (!isnan(mid) && !z.h.top) { fit_price(mid, z.h.h); layout(); z.refit = 1; }
         if (z.h.top && !z.rebuild) scroll();
         if (z.rebuild) {
             heat_rebuild(&z.h, &z.tape, z.upto, z.end);
@@ -895,6 +940,7 @@ int main(int argc, char **argv) {
             z.ref_at = t;
             if (heat_set_ref(&z.h, heat_sample_ref(&z.h))) z.dirty = 1;
         }
+        if (!z.h.top || z.refit) continue;      /* just opened: the first picture is the fitted one */
         if (z.dirty && now(CLOCK_MONOTONIC) - z.drawn_at >= 4 * MS) draw();
     }
     if (z.t.gfx) gfx_forget_all();

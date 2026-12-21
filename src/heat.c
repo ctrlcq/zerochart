@@ -1,22 +1,36 @@
+#define _GNU_SOURCE
 #include "heat.h"
 
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
+/* Straight from the kernel: mremap moves pages, not bytes, so growing never copies, and the
+ * start can go without moving the rest. Memory is only used once there's something in it. */
 int tape_add(struct tape *t, const struct zq_event *ev, size_t n) {
     if (t->n + n > t->cap) {
-        size_t cap = t->cap ? t->cap : 1 << 16;
-        while (cap < t->n + n) cap *= 2;
-        struct zq_event *e = realloc(t->own, cap * sizeof *e);
-        if (!e) return -1;
-        t->own = e;
-        t->ev = e;
-        t->cap = cap;
+        size_t was = t->cap * sizeof *ev, len = was + ((size_t)64 << 20);
+        while (len < (t->n + n) * sizeof *ev) len *= 2;
+        void *m = was ? mremap(t->own, was, len, MREMAP_MAYMOVE)
+                      : mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) return -1;
+        t->ev = t->own = m;
+        t->cap = len / sizeof *ev;
     }
     memcpy(t->own + t->n, ev, n * sizeof *ev);
     t->n += n;
     return 0;
+}
+
+static_assert(CHECKPOINT * sizeof(struct zq_event) % 65536 == 0, "");       /* whole pages */
+
+void tape_trim(struct tape *t, size_t n) {
+    if (!n) return;
+    munmap(t->own, n * sizeof *t->own);
+    t->ev = t->own += n;
+    t->n -= n;
+    t->cap -= n;
 }
 
 /* ---- the ladder */
@@ -30,7 +44,10 @@ static int ladder_place(struct ladder *l, double price) {
     if (n > 1 << 22) n = 1 << 22;
     for (int s = 0; s < 2; s++) {
         free(l->size[s]);
-        if (!(l->size[s] = calloc((size_t)n, sizeof(float)))) return -1;
+        free(l->has[s]);
+        l->size[s] = calloc((size_t)n, sizeof(float));
+        l->has[s] = calloc((size_t)n / 64 + 1, 8);
+        if (!l->size[s] || !l->has[s]) return -1;
     }
     l->n = n;
     l->base = tick_of(l, price) - n / 2;
@@ -43,12 +60,21 @@ static int ladder_place(struct ladder *l, double price) {
 
 static void ladder_clear(struct ladder *l) {
     if (!l->n) return;
-    if (l->lo <= l->hi)
-        for (int s = 0; s < 2; s++) memset(l->size[s] + l->lo, 0, (size_t)(l->hi - l->lo + 1) * sizeof(float));
+    for (int s = 0; s < 2; s++)
+        for (int64_t w = l->lo >> 6; w <= l->hi >> 6; w++) {
+            for (uint64_t b = l->has[s][w]; b; b &= b - 1) l->size[s][w * 64 + __builtin_ctzll(b)] = 0;
+            l->has[s][w] = 0;
+        }
     l->best[0] = -1;
     l->best[1] = l->n;
     l->lo = l->n;
     l->hi = -1;
+}
+
+static void ladder_put(struct ladder *l, int side, int64_t i, float size) {
+    uint64_t *w = &l->has[side][i >> 6], bit = 1ull << (i & 63);
+    l->size[side][i] = size;
+    *w = size != 0 ? *w | bit : *w & ~bit;
 }
 
 /* Returns the slot it set, -1 if none. */
@@ -56,7 +82,7 @@ static int64_t ladder_set(struct ladder *l, int side, double price, float size) 
     if (!l->n && ladder_place(l, price)) return -1;
     int64_t i = tick_of(l, price) - l->base;
     if (i < 0 || i >= l->n) return -1;
-    l->size[side][i] = size;
+    ladder_put(l, side, i, size);
     if (size > 0) {
         if (i < l->lo) l->lo = i;
         if (i > l->hi) l->hi = i;
@@ -176,13 +202,16 @@ static void free_view(struct heat *h) {
     free(h->is_changed);
 }
 
+static void free_checkpoint(struct checkpoint *c) {
+    for (int s = 0; s < 2; s++) free(c->at[s]), free(c->size[s]);
+    free(c->dots);
+}
+
 void heat_free(struct heat *h) {
     free_view(h);
     free(h->dots);
-    free(h->book.size[0]);
-    free(h->book.size[1]);
-    for (size_t i = 0; i < h->ncp; i++)
-        for (int s = 0; s < 2; s++) free(h->cp[i].at[s]), free(h->cp[i].size[s]);
+    for (int s = 0; s < 2; s++) free(h->book.size[s]), free(h->book.has[s]);
+    for (size_t i = 0; i < h->ncp; i++) free_checkpoint(&h->cp[i]);
     free(h->cp);
 }
 
@@ -336,6 +365,23 @@ static void advance_to(struct heat *h, int64_t k, int64_t from) {
             raster(h, h->k);
 }
 
+/* Room for one more. 0: out of memory. */
+static int dot_room(struct heat *h) {
+    if (h->ndots < h->dots_cap) return 1;
+    size_t keep = 0;                            /* first drop what scrolled off */
+    for (size_t i = 0; i < h->ndots; i++)
+        if (h->dots[i].col > h->k - h->w - reach(h)) h->dots[keep++] = h->dots[i];
+    h->ndots = keep;
+    if (h->ndots > h->dots_cap / 2 || !h->dots_cap) {
+        size_t cap = h->dots_cap ? h->dots_cap * 2 : 4096;
+        struct dot *n = realloc(h->dots, cap * sizeof *n);
+        if (!n) return h->ndots < h->dots_cap;
+        h->dots = n;
+        h->dots_cap = cap;
+    }
+    return 1;
+}
+
 static void add_dot(struct heat *h, int64_t col, const struct zq_event *e) {
     float buy = zq_side(e) == ZQ_BID ? (float)e->size : 0, sell = (float)e->size - buy;
     for (size_t i = h->ndots; i-- && h->dots[i].col == col;)
@@ -346,19 +392,7 @@ static void add_dot(struct heat *h, int64_t col, const struct zq_event *e) {
             mark(h, col - r, col + r);
             return;
         }
-    if (h->ndots == h->dots_cap) {
-        size_t keep = 0;                 /* first drop what scrolled off */
-        for (size_t i = 0; i < h->ndots; i++)
-            if (h->dots[i].col > h->k - h->w - reach(h)) h->dots[keep++] = h->dots[i];
-        h->ndots = keep;
-        if (h->ndots > h->dots_cap / 2 || !h->dots_cap) {
-            size_t cap = h->dots_cap ? h->dots_cap * 2 : 4096;
-            struct dot *n = realloc(h->dots, cap * sizeof *n);
-            if (!n) return;
-            h->dots = n;
-            h->dots_cap = cap;
-        }
-    }
+    if (!dot_room(h)) return;
     float scale = (float)(h->trade_avg > 0 ? h->trade_avg : e->size);
     h->dots[h->ndots] = (struct dot){ col, e->price, buy, sell, scale };
     int r = (int)ceilf(dot_radius(h, &h->dots[h->ndots++]) + 1);
@@ -385,12 +419,23 @@ static void checkpoint(struct heat *h) {
     c->trade_avg = h->trade_avg;
     for (int s = 0; s < 2 && l->n; s++) {
         size_t n = 0;
-        for (int64_t i = l->lo; i <= l->hi; i++) n += l->size[s][i] != 0;
+        for (int64_t w = l->lo >> 6; w <= l->hi >> 6; w++)
+            if (l->has[s][w]) n += (size_t)__builtin_popcountll(l->has[s][w]);
         c->at[s] = malloc((n ? n : 1) * sizeof(int32_t));
         c->size[s] = malloc((n ? n : 1) * sizeof(float));
         if (!c->at[s] || !c->size[s]) return;
-        for (int64_t i = l->lo; i <= l->hi; i++)
-            if (l->size[s][i] != 0) c->at[s][c->n[s]] = (int32_t)i, c->size[s][c->n[s]++] = l->size[s][i];
+        for (int64_t w = l->lo >> 6; w <= l->hi >> 6; w++)
+            for (uint64_t b = l->has[s][w]; b; b &= b - 1) {
+                int64_t i = w * 64 + __builtin_ctzll(b);
+                c->at[s][c->n[s]] = (int32_t)i;
+                c->size[s][c->n[s]++] = l->size[s][i];
+            }
+    }
+    size_t d = h->ndots;
+    while (d && h->dots[d - 1].col == h->clock / h->dt) d--;
+    if (d < h->ndots && (c->dots = malloc((h->ndots - d) * sizeof *c->dots))) {
+        c->ndots = h->ndots - d;
+        memcpy(c->dots, h->dots + d, c->ndots * sizeof *c->dots);
     }
     h->ncp++;
 }
@@ -402,7 +447,7 @@ static void restore(struct heat *h, const struct checkpoint *c) {
     for (int s = 0; s < 2; s++)
         for (size_t i = 0; i < c->n[s]; i++) {
             int64_t at = c->at[s][i];
-            l->size[s][at] = c->size[s][i];
+            ladder_put(l, s, at, c->size[s][i]);
             if (at < l->lo) l->lo = at;
             if (at > l->hi) l->hi = at;
             if (s == 0 && at > l->best[0]) l->best[0] = at;
@@ -411,6 +456,23 @@ static void restore(struct heat *h, const struct checkpoint *c) {
     h->cursor = c->cursor;
     h->clock = c->clock;
     h->trade_avg = c->trade_avg;
+}
+
+size_t heat_trim(struct heat *h, size_t most) {
+    size_t i = 0;
+    while (i + 1 < h->ncp && h->cp[i + 1].cursor <= most) i++;
+    size_t n = i < h->ncp ? h->cp[i].cursor : 0;
+    if (!n || n > most) return 0;
+    for (size_t j = 0; j < i; j++) free_checkpoint(&h->cp[j]);
+    h->ncp -= i;
+    memmove(h->cp, h->cp + i, h->ncp * sizeof *h->cp);
+    for (size_t j = 0; j < h->ncp; j++) h->cp[j].cursor -= n;
+    h->cursor -= h->cursor < n ? h->cursor : n;
+    return n;
+}
+
+void heat_cut(struct heat *h, size_t n) {
+    while (h->ncp && h->cp[h->ncp - 1].cursor > n) free_checkpoint(&h->cp[--h->ncp]);
 }
 
 /* ---- moving through time */
@@ -448,6 +510,7 @@ static void replay(struct heat *h, const struct tape *t, size_t n, int64_t end) 
     mark(h, first, last);
     size_t i = h->ncp;
     while (i > 0 && h->cp[i - 1].clock / h->dt >= first - reach(h)) i--;
+    if (!i && h->ncp && !h->cp[0].cursor) i = 1;        /* the tape lost its start: this is it now */
     if (i > 0) {
         restore(h, &h->cp[i - 1]);
     } else {                                    /* nothing that early: from the start */
@@ -465,6 +528,9 @@ static void replay(struct heat *h, const struct tape *t, size_t n, int64_t end) 
         else hi = m;
     }
     h->ndots = lo;
+    if (i > 0)                                  /* with another dt they were in another column: skip */
+        for (size_t d = 0; d < h->cp[i - 1].ndots; d++)
+            if (h->cp[i - 1].dots[d].col == from_col && dot_room(h)) h->dots[h->ndots++] = h->cp[i - 1].dots[d];
     if (h->clock > 0) h->k = from_col;          /* the columns from here on get drawn again */
     else h->k = h->cursor < n ? t->ev[h->cursor].ts / h->dt : end;
     if (h->k > end) h->k = end;
