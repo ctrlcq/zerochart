@@ -8,6 +8,7 @@ struct term {
     int cols, rows, cell_w, cell_h;
     int gfx;                    /* how pixels get to the terminal */
     int kbd;                    /* kitty keyboard: keys come with press, repeat and release */
+    int mouse_px;               /* the mouse is reported in pixels, not cells */
     uint8_t *canvas;            /* without graphics: RGB, shown as ▀ half blocks */
     int cw, ch;
     size_t canvas_cap;
@@ -35,5 +36,8 @@ void term_image(struct term *t, unsigned id, const uint8_t *rgb, size_t stride, 
 /* Show the part sx,sy,sw,sh of image id at cell col,row (from 1) plus X,Y pixels. */
 void term_place(struct term *t, unsigned id, unsigned pid, int col, int row, int X, int Y, int sx, int sy, int sw,
                 int sh, int z);
+/* The same, stretched over cols x rows cells: the terminal does the scaling. */
+void term_stretch(struct term *t, unsigned id, unsigned pid, int col, int row, int cols, int rows, int sx, int sy,
+                  int sw, int sh, int z);
 void term_unplace(struct term *t, unsigned id, unsigned pid);
 void term_forget(struct term *t, unsigned id);

@@ -98,6 +98,10 @@ void heat_center(struct heat *h, double price);
 double heat_mid(const struct heat *h);
 /* Lowest bid and highest ask on screen. 0 if there's nothing. */
 int heat_range(const struct heat *h, double *lo, double *hi);
+/* What's at column k: the most liquidity within `near` rows of *row, which moves to it (*side is
+ * where the book had it), and the trade drawn there. 0 and NULL when there's nothing. */
+float heat_level_at(const struct heat *h, int64_t k, int *row, int near, int *side);
+const struct dot *heat_dot_at(const struct heat *h, int64_t k, int row);
 /* New colour scale if it's off by enough to see. 1 if it changed (everything got recoloured). */
 int heat_set_ref(struct heat *h, float ref);
 float heat_sample_ref(const struct heat *h);

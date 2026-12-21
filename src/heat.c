@@ -599,6 +599,29 @@ int heat_range(const struct heat *h, double *lo, double *hi) {
     return 1;
 }
 
+float heat_level_at(const struct heat *h, int64_t k, int *row, int near, int *side) {
+    int64_t s = k % h->w;
+    if (k < 0 || h->slot_k[s] != k) return 0;
+    float most = 0;
+    int at = *row;
+    for (int r = *row - near < 0 ? 0 : *row - near; r <= *row + near && r < h->hb; r++)
+        if (h->cell[s * h->hb + r] > most) most = h->cell[s * h->hb + r], at = r;
+    double price = h->top - (at + .5) * h->dp, bid = h->best_px[0][s], ask = h->best_px[1][s];
+    *side = isnan(bid) || (!isnan(ask) && price > (bid + ask) / 2) ? ZQ_ASK : ZQ_BID;
+    *row = at;
+    return most;
+}
+
+const struct dot *heat_dot_at(const struct heat *h, int64_t k, int row) {
+    for (size_t i = h->ndots; i--;) {           /* the last one is drawn on top */
+        const struct dot *d = &h->dots[i];
+        if (d->col < k - reach(h)) break;
+        float dx = (float)(k - d->col), dy = (float)(row - (int)((h->top - d->price) / h->dp)), r = dot_radius(h, d) + 1;
+        if (dx * dx + dy * dy <= r * r) return d;
+    }
+    return NULL;
+}
+
 static int cmp_float(const void *a, const void *b) {
     float x = *(const float *)a, y = *(const float *)b;
     return (x > y) - (x < y);

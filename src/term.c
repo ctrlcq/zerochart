@@ -80,7 +80,8 @@ static int detect(struct term *t) {
         close(fd);
     }
     b64[base64((const uint8_t *)name, strlen(name), b64)] = 0;
-    term_printf(t, "\033_Gi=31,s=1,v=1,a=q,t=s,f=24;%s\033\\\033_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\033\\\033[?u\033[c", b64);
+    term_printf(t, "\033_Gi=31,s=1,v=1,a=q,t=s,f=24;%s\033\\\033_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\033\\\033[?u\033[?1016$p\033[c",
+                b64);
     term_flush(t);
 
     char r[512];
@@ -103,6 +104,8 @@ static int detect(struct term *t) {
         while (*e >= '0' && *e <= '9') e++;
         if (*e == 'u') t->kbd = 1;
     }
+    char *px = strstr(r, "\033[?1016;");                        /* 1 set, 2 not set, anything else: can't */
+    t->mouse_px = px && (px[8] == '1' || px[8] == '2') && px[9] == '$';
     if (strstr(r, "i=31;OK")) return GFX_SHM;
     if (strstr(r, "i=32;OK")) return GFX_DIRECT;
     return GFX_NONE;
@@ -123,12 +126,17 @@ int term_open(struct term *t) {
      * scrolling everything up */
     term_printf(t, "\033[?1049h\033[?25l\033[?7l\033[2J");
     if (t->kbd) term_printf(t, "\033[>3u");     /* keys as escape codes, with press/repeat/release */
+    term_printf(t, "\033[?1003h\033[?1006h");   /* the mouse, also when no button's down */
+    if (t->mouse_px) term_printf(t, "\033[?1016h");
+    term_printf(t, "\033]22;>crosshair\033\\");
     term_flush(t);
     return 0;
 }
 
 void term_close(struct term *t) {
     if (t->kbd) term_printf(t, "\033[<u");
+    if (t->mouse_px) term_printf(t, "\033[?1016l");
+    term_printf(t, "\033]22;<\033\\\033[?1006l\033[?1003l");
     term_printf(t, "\033[0m\033[?7h\033[?25h\033[?1049l");
     term_flush(t);
     tcsetattr(0, TCSAFLUSH, &saved);
@@ -227,6 +235,12 @@ void term_place(struct term *t, unsigned id, unsigned pid, int col, int row, int
     }
     term_printf(t, "\033[%d;%dH\033_Ga=p,i=%u,p=%u,x=%d,y=%d,w=%d,h=%d,X=%d,Y=%d,z=%d,C=1,q=2\033\\", row, col, id, pid,
                 sx, sy, sw, sh, X, Y, z);
+}
+
+void term_stretch(struct term *t, unsigned id, unsigned pid, int col, int row, int cols, int rows, int sx, int sy,
+                  int sw, int sh, int z) {
+    term_printf(t, "\033[%d;%dH\033_Ga=p,i=%u,p=%u,x=%d,y=%d,w=%d,h=%d,c=%d,r=%d,z=%d,C=1,q=2\033\\", row, col, id, pid,
+                sx, sy, sw, sh, cols, rows, z);
 }
 
 void term_unplace(struct term *t, unsigned id, unsigned pid) { term_printf(t, "\033_Ga=d,d=i,i=%u,p=%u,q=2\033\\", id, pid); }

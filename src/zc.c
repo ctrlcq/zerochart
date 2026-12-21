@@ -35,7 +35,8 @@ static int64_t now(clockid_t c) {
 /* ---- the axis: digits from a real font (font.h), each label exactly on its price */
 
 static const uint8_t AXIS_BG[3] = { 13, 15, 20 }, AXIS_FG[3] = { 125, 133, 145 }, MID_BG[3] = { 205, 212, 218 },
-                     MID_FG[3] = { 13, 15, 20 };
+                     MID_FG[3] = { 13, 15, 20 }, CUR_BG[3] = { 62, 70, 86 }, CUR_FG[3] = { 225, 230, 235 },
+                     CROSS[3] = { 84, 93, 110 };
 
 static void text(uint8_t *px, int cw, int ch, int x, int y, const char *s, const uint8_t *c, const struct font *f) {
     for (; *s; s++, x += f->w) {
@@ -160,10 +161,14 @@ static struct {
 
     /* where the view is going: it glides there */
     int live, fit, refit;       /* right edge on now; price range fits what's on screen */
+    int by_hand;                /* you zoomed, it didn't by itself */
     int64_t end;                /* the column at the right edge */
     double et, vt;              /* where end and view are headed */
     int held[4];                /* arrow keys down (kitty tells us when they're let go) */
-    int64_t held_at[4], held_seen[4], nav_at;
+    double owed[4];             /* a tap still slides this far, in screens */
+    int64_t held_seen[4], nav_at;
+    int mx, my, over, drag;     /* the mouse, in columns and rows: what it's over, is the button down */
+    double drag_x, drag_y;      /* dragged so far without letting go of now, or of the fitted price */
     double tick;
     int64_t dt;                 /* -d */
     int precision;
@@ -272,8 +277,6 @@ static void fit(int force) {
     }
     if (force || off || big) z.vt = (h->top - (lo + hi) / 2) / h->dp - h->h / 2.0;
 }
-
-static double view_mid(void) { return z.h.top - (z.h.view + z.h.h / 2.0) * z.h.dp; }
 
 /* ---- live */
 
@@ -405,7 +408,9 @@ static void trim(void) {
  * the columns that changed and moves the strips; scrolling up and down only moves them. */
 
 #define SW 64
-enum { IMG_AXIS = 2, IMG_MID = 3, IMG_STRIP = 100 };
+enum { IMG_AXIS = 2, IMG_MID, IMG_GLIDE, IMG_GLIDE_AXIS, IMG_ACROSS, IMG_DOWN, IMG_CUR, IMG_STRIP = 100 };
+/* This far down, images are under text that has a background: the box by the mouse is text. */
+enum { Z_CHART = INT32_MIN / 2 - 10, Z_GLIDE, Z_CROSS, Z_MID, Z_CUR };
 
 static struct {
     int strips, split;          /* how many; the one the ring's seam cuts in two */
@@ -413,21 +418,48 @@ static struct {
     int64_t s0;                 /* slot of the oldest column, at the left edge */
     int view, axis_view, mid_y, img_cols, ax_w;
     double axis_top, axis_dp;
-    char mid[32];
+    char mid[32], cur[32];
     uint8_t *axis, *box;
+    int stale;                  /* the strips changed while a glide covered them */
+    int gliding, lines, mx, my, cur_y;  /* what kitty has: the glide, the cross and where it is */
 } g;
+
+/* What's on screen: the price at the top, the time at the right edge, and what a pixel is. */
+struct cam { double top, dp, right, dt; };
+
+static struct cam cam_heat(void) {
+    return (struct cam){ z.h.top - z.h.view * z.h.dp, z.h.dp, (double)(z.h.k + 1) * (double)z.h.dt, (double)z.h.dt };
+}
+
+/* Zooming glides: kitty stretches one picture, so a frame of it costs next to nothing, while
+ * the camera moves to where the heatmap already is. Zooming in that's the old picture, zooming
+ * out the new one: whichever has everything that shows on the way. */
+#define GLIDE (140 * MS)
+
+static struct {
+    int on, fresh;              /* fresh: kitty doesn't have the picture yet */
+    int64_t t0;
+    struct cam from, at, pic;   /* where it started, where it is, and what the picture shows */
+    uint8_t *px, *axis;
+} glide;
+
+static struct { double top, dp; int64_t dt; int view; struct cam cam; } seen;   /* the last frame drawn */
+
+static struct cam cam(void) { return glide.on ? glide.at : cam_heat(); }
 
 static void gfx_forget_all(void) {
     for (int j = 0; j < g.strips; j++) term_forget(&z.t, IMG_STRIP + j);
-    term_forget(&z.t, IMG_AXIS);
-    term_forget(&z.t, IMG_MID);
+    for (unsigned id = IMG_AXIS; id <= IMG_CUR; id++) term_forget(&z.t, id);
     g.strips = 0;
     g.split = -1;
+    g.gliding = g.lines = glide.on = 0;
+    g.mx = g.my = g.cur_y = -1;
+    g.cur[0] = 0;
 }
 
 /* columns sx.. of a strip, sw wide, at x pixels from the left */
 static void strip_at(unsigned id, unsigned pid, int x, int sx, int sw) {
-    term_place(&z.t, id, pid, x / z.t.cell_w + 1, 1, x % z.t.cell_w, 0, sx, z.h.view, sw, z.h.h, 0);
+    term_place(&z.t, id, pid, x / z.t.cell_w + 1, 1, x % z.t.cell_w, 0, sx, z.h.view, sw, z.h.h, Z_CHART);
 }
 
 /* rows r0..r1-1 of every strip */
@@ -439,7 +471,7 @@ static void send_rows(int r0, int r1) {
                    j * SW + SW <= h->w ? SW : h->w - j * SW, r1 - r0, 1, 0, r0);
 }
 
-static void gfx_draw(int what, int64_t lo, int64_t hi) {
+static void strips_draw(int what, int64_t lo, int64_t hi) {
     struct heat *h = &z.h;
     struct term *t = &z.t;
     int w = h->w, n = (w + SW - 1) / SW, moved = 0;
@@ -513,9 +545,90 @@ static void gfx_draw(int what, int64_t lo, int64_t hi) {
         g.axis_view = -1;
     }
     if (h->view != g.axis_view) {
-        term_place(t, IMG_AXIS, 1, g.img_cols + 1, 1, 0, 0, 0, h->view, g.ax_w, h->h, 0);
+        term_place(t, IMG_AXIS, 1, g.img_cols + 1, 1, 0, 0, 0, h->view, g.ax_w, h->h, Z_CHART);
         g.axis_view = h->view;
     }
+}
+
+/* The picture a glide stretches: what the heatmap has on screen now. */
+static void glide_picture(void) {
+    int64_t lo, hi;
+    if (heat_compose(&z.h, &lo, &hi)) g.stale = 1;
+    paint(glide.px, z.h.w, &z.h);
+    glide.pic = cam_heat();
+    glide.fresh = 1;
+}
+
+/* The heatmap has to be redrawn. If that's a zoom, glide there. */
+static void rebuild(void) {
+    struct heat *h = &z.h;
+    int zoomed = g.strips && glide.px && (h->dt != seen.dt || h->dp != seen.dp);
+    if (z.live && !z.by_hand && !glide.on) zoomed = 0;      /* price outgrew the screen: no time for that */
+    struct cam from = glide.on ? glide.at : seen.cam, pic = glide.on ? glide.pic : seen.cam;
+    int old = (double)h->dt <= pic.dt && h->dp <= pic.dp;
+    if (zoomed && old && !glide.on) {           /* it's still there, the numbers it was drawn with aren't */
+        double top = h->top, dp = h->dp;
+        int64_t dt = h->dt;
+        int view = h->view;
+        h->top = seen.top, h->dp = seen.dp, h->dt = seen.dt, h->view = seen.view;
+        glide_picture();
+        h->top = top, h->dp = dp, h->dt = dt, h->view = view;
+    }
+    heat_rebuild(h, &z.tape, z.upto, z.end);
+    z.rebuild = 0;
+    z.dirty = 1;
+    if (!zoomed) return;
+    struct cam to = cam_heat();                 /* somewhere else entirely (f, from the past): just go */
+    glide.on = fabs(to.right - from.right) < h->w * fmax(to.dt, from.dt) / 2 &&
+               fabs(to.top - from.top) < h->h * fmax(to.dp, from.dp) / 2;
+    if (!glide.on) return;
+    if (!old) glide_picture();
+    glide.from = glide.at = from;
+    glide.t0 = now(CLOCK_MONOTONIC);
+}
+
+static void glide_move(void) {
+    double p = (double)(now(CLOCK_MONOTONIC) - glide.t0) / GLIDE;
+    if (p >= 1) { glide.on = 0; return; }
+    p = 1 - (1 - p) * (1 - p) * (1 - p);        /* fast, then slowing down */
+    struct cam a = glide.from, b = cam_heat();
+    glide.at = (struct cam){ a.top + (b.top - a.top) * p, a.dp + (b.dp - a.dp) * p,
+                             a.right + (b.right - a.right) * p, a.dt + (b.dt - a.dt) * p };
+}
+
+/* The part of the picture the camera sees, over the whole chart, and an axis to match. */
+static void glide_draw(void) {
+    struct heat *h = &z.h;
+    struct term *t = &z.t;
+    struct cam c = glide.at, p = glide.pic;
+    if (glide.fresh) term_image(t, IMG_GLIDE, glide.px, (size_t)h->w * 3, h->w, h->h, 0, 0, 0);
+    glide.fresh = 0;
+    double r = h->w - (p.right - c.right) / p.dt, l = r - h->w * c.dt / p.dt;
+    double u = (p.top - c.top) / p.dp, d = u + h->h * c.dp / p.dp;
+    int x0 = l > 0 ? (int)lround(l) : 0, x1 = r < h->w ? (int)lround(r) : h->w;
+    int y0 = u > 0 ? (int)lround(u) : 0, y1 = d < h->h ? (int)lround(d) : h->h;
+    if (x1 > x0 && y1 > y0)
+        term_stretch(t, IMG_GLIDE, 1, 1, 1, g.img_cols, t->rows - 1, x0, y0, x1 - x0, y1 - y0, Z_GLIDE);
+    rect(glide.axis, g.ax_w, h->h, 0, 0, g.ax_w, h->h, AXIS_BG);
+    axis_labels(glide.axis, g.ax_w, h->h, 0, c.top, c.dp, h->book.tick, z.precision, z.font);
+    term_image(t, IMG_GLIDE_AXIS, glide.axis, (size_t)g.ax_w * 3, g.ax_w, h->h, 0, 0, 0);
+    term_place(t, IMG_GLIDE_AXIS, 1, g.img_cols + 1, 1, 0, 0, 0, 0, g.ax_w, h->h, Z_GLIDE);
+    g.gliding = 1;
+}
+
+static void gfx_draw(int what, int64_t lo, int64_t hi) {
+    struct heat *h = &z.h;
+    struct term *t = &z.t;
+    if (glide.on) {
+        glide_draw();
+        if (what) g.stale = 1;
+    } else {
+        strips_draw(g.stale ? 2 : what, lo, hi);
+        g.stale = 0;
+        if (g.gliding) term_forget(t, IMG_GLIDE), term_forget(t, IMG_GLIDE_AXIS);
+        g.gliding = 0;
+    }
+    struct cam c = cam();
 
     /* the mid in a box: a tiny image of its own */
     double mid = heat_mid(h);
@@ -523,7 +636,7 @@ static void gfx_draw(int what, int64_t lo, int64_t hi) {
     int bh = box_height(z.font), y = INT_MIN + 1;
     if (!isnan(mid)) {
         snprintf(s, sizeof s, "%.*f", z.precision, mid);
-        y = (int)((h->top - mid) / h->dp) - h->view - bh / 2;
+        y = (int)floor((c.top - mid) / c.dp + 1e-6) - bh / 2;
     }
     if (strcmp(s, g.mid)) {
         if (*s) {
@@ -535,7 +648,7 @@ static void gfx_draw(int what, int64_t lo, int64_t hi) {
     }
     if (y != g.mid_y) {
         if (*s && y >= 0 && y + bh <= h->h)
-            term_place(t, IMG_MID, 1, g.img_cols + 1, y / t->cell_h + 1, 0, y % t->cell_h, 0, 0, g.ax_w, bh, 1);
+            term_place(t, IMG_MID, 1, g.img_cols + 1, y / t->cell_h + 1, 0, y % t->cell_h, 0, 0, g.ax_w, bh, Z_MID);
         else
             term_unplace(t, IMG_MID, 1);
         g.mid_y = y;
@@ -560,6 +673,104 @@ static void cells_draw(void) {
                     z.precision, mid);
 }
 
+/* ---- the mouse: a cross, its price on the axis, and a box that says what's there */
+
+enum { AWAY, CHART, AXIS };
+
+static struct { int n, row, col, w; char s[1024]; } tip;    /* the box on screen, n lines */
+
+static double floor_tick(double p) { return floor(p / z.h.book.tick + 1e-6) * z.h.book.tick; }
+
+/* What's at the mouse: price, time, liquidity, trades. How many lines. */
+static int tip_lines(char s[4][48]) {
+    struct heat *h = &z.h;
+    struct cam c = cam();
+    double price = c.top - (z.my + .5) * c.dp;
+    int64_t k = (int64_t)((c.right - (h->w - 1 - z.mx + .5) * c.dt) / (double)h->dt);
+    int row = (int)floor((h->top - price) / h->dp), side = 0, n = 0;
+    if (k <= 0 || row < 0 || row >= h->hb) return 0;
+    const struct dot *d = heat_dot_at(h, k, row);
+    float size = heat_level_at(h, k, &row, z.t.gfx ? 3 : 0, &side);     /* levels are thin: near is enough */
+    if (size > 0) price = h->top - (row + .5) * h->dp;
+    snprintf(s[n++], 48, "%.*f", z.precision, floor_tick(price));
+    int64_t ts = k * h->dt;
+    time_t sec = ts / 1000000000;
+    struct tm tm;
+    localtime_r(&sec, &tm);
+    size_t at = strftime(s[n], 48, "%H:%M:%S", &tm);
+    if (h->dt < 1000 * MS) snprintf(s[n] + at, 48 - at, ".%03d", (int)(ts / MS % 1000));
+    n++;
+    if (size > 0) snprintf(s[n++], 48, "%s %.4g", side == ZQ_BID ? "bid" : "ask", (double)size);
+    if (d && d->buy > 0 && d->sell > 0) snprintf(s[n++], 48, "bought %.3g, sold %.3g", (double)d->buy, (double)d->sell);
+    else if (d) snprintf(s[n++], 48, "%s %.3g", d->buy > 0 ? "bought" : "sold", (double)(d->buy + d->sell));
+    return n;
+}
+
+/* Text on top of the images, written only when it changes. */
+static void tip_draw(void) {
+    struct term *t = &z.t;
+    char line[4][48], s[sizeof tip.s] = "";
+    int n = z.over == CHART && z.h.top ? tip_lines(line) : 0, w = 0;
+    for (int i = 0; i < n; i++)
+        if ((int)strlen(line[i]) + 2 > w) w = (int)strlen(line[i]) + 2;
+    int cols = t->cols - z.axis_cols, rows = t->rows - 1;
+    int col = (t->gfx ? z.mx / t->cell_w : z.mx) + 1, row = (t->gfx ? z.my / t->cell_h : z.my / 2) + 1;
+    col = col + 1 + w <= cols ? col + 2 : col - 1 - w;      /* right of the mouse and below, if there's room */
+    row = row + n <= rows ? row + 1 : row - n;
+    if (col < 1 || row < 1) n = 0;
+    for (int i = 0, len = 0; i < n; i++)
+        len += snprintf(s + len, sizeof s - (size_t)len, "\033[%d;%dH\033[48;2;24;28;37;38;2;%sm %-*s\033[0m", row + i,
+                        col, i ? "160;168;180" : "235;239;243", w - 1, line[i]);
+    if (t->gfx) {
+        if (tip.n == n && !strcmp(s, tip.s)) return;
+        for (int i = 0; i < tip.n; i++) term_printf(t, "\033[%d;%dH%*s", tip.row + i, tip.col, tip.w, "");
+    }                                           /* half blocks: they were just all drawn again */
+    tip.n = n, tip.row = row, tip.col = col, tip.w = w;
+    strcpy(tip.s, s);
+    term_printf(t, "%s", s);
+}
+
+static void cross_draw(void) {
+    struct term *t = &z.t;
+    int w = z.h.w, h = z.h.h, x = z.over == CHART ? z.mx : -1, y = z.over ? z.my : -1;
+    if (z.over && !g.lines) {
+        int most = w > h ? w : h;
+        uint8_t *px = malloc((size_t)most * 3);
+        if (!px) return;
+        rect(px, most, 1, 0, 0, most, 1, CROSS);
+        term_image(t, IMG_ACROSS, px, (size_t)w * 3, w, 1, 0, 0, 0);
+        term_image(t, IMG_DOWN, px, 3, 1, h, 0, 0, 0);
+        free(px);
+        g.lines = 1;
+    }
+    if (x != g.mx) {
+        if (x < 0) term_unplace(t, IMG_DOWN, 1);
+        else term_place(t, IMG_DOWN, 1, x / t->cell_w + 1, 1, x % t->cell_w, 0, 0, 0, 1, h, Z_CROSS);
+        g.mx = x;
+    }
+    if (y != g.my) {
+        if (y < 0) term_unplace(t, IMG_ACROSS, 1), term_unplace(t, IMG_CUR, 1), g.cur_y = -1;
+        else term_place(t, IMG_ACROSS, 1, 1, y / t->cell_h + 1, 0, y % t->cell_h, 0, 0, w, 1, Z_CROSS);
+        g.my = y;
+    }
+    if (y < 0) return;
+    struct cam c = cam();
+    char s[sizeof g.cur];
+    int bh = z.font->h + 6, top = y - bh / 2;
+    top = top < 0 ? 0 : top > h - bh ? h - bh : top;
+    snprintf(s, sizeof s, "%.*f", z.precision, floor_tick(c.top - (y + .5) * c.dp));
+    if (strcmp(s, g.cur)) {
+        rect(g.box, g.ax_w, bh, 0, 0, g.ax_w, bh, CUR_BG);
+        text(g.box, g.ax_w, bh, tick_len(z.font) + 4, 3, s, CUR_FG, z.font);
+        term_image(t, IMG_CUR, g.box, (size_t)g.ax_w * 3, g.ax_w, bh, 0, 0, 0);
+        strcpy(g.cur, s);
+        g.cur_y = -1;
+    }
+    if (top == g.cur_y) return;
+    term_place(t, IMG_CUR, 1, g.img_cols + 1, top / t->cell_h + 1, 0, top % t->cell_h, 0, 0, g.ax_w, bh, Z_CUR);
+    g.cur_y = top;
+}
+
 static void layout(void) {
     struct term *t = &z.t;
     term_size(t);
@@ -579,12 +790,15 @@ static void layout(void) {
         g.ax_w = z.axis_cols * t->cell_w;
         g.axis = realloc(g.axis, (size_t)g.ax_w * z.h.hb * 3);
         g.box = realloc(g.box, (size_t)g.ax_w * box_height(z.font) * 3);
+        glide.px = realloc(glide.px, (size_t)z.h.w * z.h.h * 3);
+        glide.axis = realloc(glide.axis, (size_t)g.ax_w * z.h.h * 3);
         g.axis_top = NAN;
         g.mid[0] = 0;
         g.mid_y = INT_MIN;
     }
     term_printf(t, "\033[0m\033[2J");
     z.bar[0] = 0;
+    tip.n = 0;
     center(!isnan(mid) ? mid : 0);
     if (isnan(mid)) z.h.top = 0;
 }
@@ -612,11 +826,18 @@ static void status(struct term *t) {
                      fmt_ns(win_p50(&z.draw_w), c));
         z.stats_at = n0;
     }
+    const char *hint = z.note[0] ? z.note : "q  drag or arrows pan  scroll or +- time  ctrl+scroll or [] price  f fit";
+    int room = t->cols - (int)strlen(z.name) - 7, esc = 0;      /* what's left of the row for it */
+    for (const char *p = z.stats; *p; p++) {
+        if (*p == '\033') esc = 1;
+        if (!esc && (*p & 0xc0) != 0x80) room--;
+        if (*p == 'm') esc = 0;
+    }
     char s[sizeof z.bar];
     snprintf(s, sizeof s,
              "\033[%d;1H\033[48;2;17;20;27m\033[K \033[1;38;2;225;230;235m%s\033[22;38;2;60;66;78m \xe2\x94\x82 "
-             "\033[38;2;140;148;160m%s\033[38;2;60;66;78m \xe2\x94\x82 \033[38;2;95;102;115m%s\033[0m",
-             t->rows, z.name, z.stats, z.note[0] ? z.note : "q  arrows pan  +- time  [] price  f fit  space ,.");
+             "\033[38;2;140;148;160m%s\033[38;2;60;66;78m \xe2\x94\x82 \033[38;2;95;102;115m%.*s\033[0m",
+             t->rows, z.name, z.stats, room > 0 ? room : 0, hint);
     if (!strcmp(s, z.bar)) return;
     strcpy(z.bar, s);
     term_printf(t, "%s", s);
@@ -626,46 +847,58 @@ static void draw(void) {
     int64_t t0 = now(CLOCK_MONOTONIC), lo = 0, hi = -1;
     struct term *t = &z.t;
     int what = heat_compose(&z.h, &lo, &hi);
+    if (glide.on) glide_move();
     term_printf(t, "\033[?2026h");          /* the terminal shows it all at once */
-    if (t->gfx) gfx_draw(what, lo, hi);
+    if (t->gfx) gfx_draw(what, lo, hi), cross_draw();
     else cells_draw();
+    tip_draw();
     status(t);
     term_printf(t, "\033[?2026l");
     term_flush(t);
 
     int64_t t1 = now(CLOCK_MONOTONIC);
     win_add(&z.draw_w, (double)(t1 - t0));
-    if (z.pending_recv) {
+    if (z.pending_recv && !glide.on) {      /* a glide covers what's new */
         int64_t wall = now(CLOCK_REALTIME);
         win_add(&z.screen_w, (double)(wall - z.pending_recv));
         win_add(&z.exch_w, (double)(wall - z.pending_exch));
         z.pending_recv = 0;
     }
     z.drawn_at = t1;
-    z.dirty = 0;
+    z.dirty = glide.on;
+    seen.top = z.h.top, seen.dp = z.h.dp, seen.dt = z.h.dt, seen.view = z.h.view, seen.cam = cam_heat();
 }
 
 /* ---- keys */
 
 enum { UP, DOWN, RIGHT, LEFT };                 /* in the order of their escape codes, A to D */
 #define ARROW 0x110000                          /* past the last codepoint */
-#define TAP 8                                   /* a tap moves 1/8 of the screen */
-#define SPEED 0.8                               /* holding moves 0.8 screens a second */
+#define TAP 0.125                               /* a tap moves 1/8 of the screen */
+#define SPEED 0.8                               /* at 0.8 screens a second. Holding keeps going */
 
 static void history(void) {                     /* stop following now */
     if (z.live) z.live = 0, z.et = (double)z.end;
 }
 
-static void tap(int a) {
-    if (a == UP || a == DOWN) {
-        z.vt += (a == UP ? -1 : 1) * z.h.h / (double)TAP;
-        z.fit = 0;
-    } else if (a == LEFT) {
-        history();
-        z.et -= z.h.w / (double)TAP;
-    } else if (!z.live) {
-        z.et += z.h.w / (double)TAP;
-    }
+/* One step of zoom. Column x, or row y, stays where it is. */
+static void zoom_time(int out, double x) {
+    int64_t dt = dt_step(z.h.dt, out);
+    double off = z.h.w - 1 - x;
+    if (dt == z.h.dt) return;
+    if (!z.live) z.et = (z.et - off + .5) * (double)z.h.dt / (double)dt + off - .5, z.end = llround(z.et);
+    z.h.dt = dt;                                /* following now: the right edge stays on it */
+    z.rebuild = z.by_hand = 1;
+}
+
+static void zoom_price(int out, double y) {
+    double price = z.h.top - (z.h.view + y) * z.h.dp, dp = dp_step(z.h.dp, out);
+    if (dp == z.h.dp) return;
+    z.h.dp = dp;
+    z.fit = 0;
+    center(price);
+    z.h.view = (int)lround((z.h.top - price) / dp - y);
+    z.vt = z.h.view;
+    z.by_hand = 1;
 }
 
 static void press(int key, int ev) {
@@ -677,27 +910,19 @@ static void press(int key, int ev) {
         z.held_seen[a] = t;
         if (ev == 2 && z.t.kbd) return;         /* held: it's moving already */
         if (!z.t.kbd && t - last < 200 * MS) {  /* no kitty keys: a quick repeat means held */
-            if (!z.held[a]) z.held[a] = 1, z.held_at[a] = t - 150 * MS;
+            z.held[a] = 1;
             return;
         }
-        tap(a);
-        if (z.t.kbd) z.held[a] = 1, z.held_at[a] = t;
+        z.owed[a] += TAP;
+        z.held[a] = z.t.kbd;
         return;
     }
     if (ev == 3) return;
     if (key == 'q' || key == 3) quit = 1;
-    else if (key == '+' || key == '=' || key == '-') {
-        int64_t dt = dt_step(z.h.dt, key == '-');
-        if (!z.live) z.et = (z.et + 1) * (double)z.h.dt / (double)dt - 1, z.end = llround(z.et);
-        z.h.dt = dt;                            /* keeps the right edge where it is */
-        z.rebuild = 1;
-    } else if (key == ']' || key == '[') {      /* around the middle of the screen */
-        double mid = view_mid();
-        z.h.dp = dp_step(z.h.dp, key == '[');
-        z.fit = 0;
-        center(mid);
-    } else if (key == 'f') {
-        z.fit = z.live = z.refit = 1;
+    else if (key == '+' || key == '=' || key == '-') zoom_time(key == '-', z.h.w - .5);     /* around the right edge */
+    else if (key == ']' || key == '[') zoom_price(key == '[', z.h.h / 2.0);                 /* and the middle */
+    else if (key == 'f') {
+        z.fit = z.live = z.refit = z.by_hand = 1;
     } else if (key == ' ' && z.replay) z.paused = !z.paused;
     else if (key == '.' && z.replay) z.speed *= 2;
     else if (key == ',' && z.replay) z.speed /= 2;
@@ -706,11 +931,82 @@ static void press(int key, int ev) {
     z.dirty = 1;
 }
 
+/* Following now, or with the price fitted, a drag has to go a little further before it lets go
+ * of that, so a small slip doesn't. How far to move. */
+static double slack(double *moved, double by, double most) {
+    *moved += by;
+    if (fabs(*moved) <= most) return 0;
+    by = *moved - copysign(most, *moved);
+    *moved = 0;
+    return by;
+}
+
+/* The chart moves with the mouse, right away: no gliding. */
+static void drag(double dx, double dy) {
+    if (z.live && dx < 0) z.drag_x = 0;         /* there's nothing after now */
+    else if (z.live) dx = slack(&z.drag_x, dx, z.t.gfx ? z.t.cell_w * 2 : 2);
+    if (dx > 0) history();
+    if (!z.live) z.et -= dx, z.end = llround(z.et);
+    if (z.fit) dy = slack(&z.drag_y, dy, z.t.gfx ? z.t.cell_h : 2);
+    if (!dy) return;
+    z.fit = 0;
+    z.vt -= dy;
+    long v = lround(z.vt);
+    if (v >= 0 && v <= z.h.hb - z.h.h) z.h.view = (int)v;
+}
+
+/* b is the button and what else is down, the way xterm sends it. x, y count from 1. */
+static void mouse(int b, int x, int y, int down) {
+    struct term *t = &z.t;
+    if (!z.h.w || !z.h.top) return;
+    z.dirty = 1;
+    if (b & 256) { z.over = AWAY; return; }     /* kitty: it left the window */
+    int was_x = z.mx, was_y = z.my, axis = t->gfx ? z.axis_cols * t->cell_w : z.axis_cols;
+    x--, y--;
+    if (t->mouse_px && !t->gfx) x /= t->cell_w, y /= t->cell_h;
+    if (!t->mouse_px && t->gfx) x = x * t->cell_w + t->cell_w / 2, y = y * t->cell_h + t->cell_h / 2;
+    z.mx = x;
+    z.my = t->gfx ? y : y * 2;
+    z.over = x < 0 || z.my < 0 || z.my >= z.h.h || x >= z.h.w + axis ? AWAY : x < z.h.w ? CHART : AXIS;
+    if (b & 64) {                               /* scroll: 0 up, 1 down, 2 left, 3 right */
+        if (!z.over) return;
+        if (b & 2) {
+            if (!(b & 1)) history();
+            if (!z.live) z.et += (b & 1 ? 1 : -1) * z.h.w * TAP / 2;
+        } else if (z.over == AXIS || b & 16) {  /* on the axis or with ctrl: price */
+            zoom_price(b & 1, z.my + .5);
+        } else {
+            zoom_time(b & 1, x);
+        }
+        z.stats[0] = 0;
+    } else if (b & 32) {                        /* moved, and 3 is no button */
+        if ((b & 3) == 3) z.drag = 0;
+        if (z.drag) drag(z.mx - was_x, z.my - was_y);
+    } else if (!(b & 3)) {
+        z.drag = down && z.over == CHART;
+        z.drag_x = z.drag_y = 0;
+    }
+}
+
 /* Keys come as text, or as escape codes: "\033[A" for an arrow, and with kitty's keyboard
- * protocol "\033[1;1:3A" (modifiers 1, event 3: released) or "\033[99;5u" (ctrl+c). */
-static void keys(const char *k, size_t n) {
+ * protocol "\033[1;1:3A" (modifiers 1, event 3: released) or "\033[99;5u" (ctrl+c). The mouse
+ * is "\033[<0;12;34M", with an m when a button's let go. How much of it was whole. */
+static size_t keys(const char *k, size_t n) {
     for (size_t i = 0; i < n;) {
         int key, mods = 1, ev = 1;
+        if (n - i > 2 && !memcmp(k + i, "\033[<", 3)) {
+            int v[3] = { 0 }, neg[3] = { 0 }, f = 0;
+            size_t j = i + 3;
+            for (; j < n && ((k[j] >= '0' && k[j] <= '9') || k[j] == ';' || k[j] == '-'); j++) {
+                if (k[j] == ';') f++;
+                else if (f < 3 && k[j] == '-') neg[f] = 1;
+                else if (f < 3 && v[f] < 100000) v[f] = v[f] * 10 + k[j] - '0';
+            }
+            if (j >= n) return i;
+            i = j + 1;
+            if (k[j] == 'M' || k[j] == 'm') mouse(v[0], neg[1] ? -v[1] : v[1], neg[2] ? -v[2] : v[2], k[j] == 'M');
+            continue;
+        }
         if (k[i] == '\033' && i + 1 < n && k[i + 1] == '[') {
             int v[2][2] = { { -1, -1 }, { -1, -1 } }, f = 0, s = 0;
             size_t j = i + 2;
@@ -719,7 +1015,7 @@ static void keys(const char *k, size_t n) {
                 else if (k[j] == ':') s++;
                 else if (f < 2 && s < 2) v[f][s] = (v[f][s] < 0 ? 0 : v[f][s] * 10) + k[j] - '0';
             }
-            if (j >= n) break;
+            if (j >= n) return i;
             i = j + 1;
             if (v[1][0] > 0) mods = v[1][0];
             if (v[1][1] > 0) ev = v[1][1];
@@ -732,21 +1028,36 @@ static void keys(const char *k, size_t n) {
         }
         press(key, ev);
     }
+    return n;
 }
 
-/* Where the view should be, a frame at a time: held arrows move it, then it glides there. */
+static void read_keys(void) {
+    static char k[4096];                        /* a fast mouse sends a lot */
+    static size_t had;                          /* half an escape code: the rest comes next */
+    ssize_t n = read(0, k + had, sizeof k - had);
+    if (n <= 0) return;
+    size_t all = had + (size_t)n, used = keys(k, all);
+    had = all - used < 64 ? all - used : 0;
+    memmove(k, k + used, had);
+}
+
+/* Where the view should be, a frame at a time. An arrow moves it from the first frame, always at
+ * the same speed: 1/8 of the screen for a tap, and for as long as it's held. */
 static void navigate(double secs, int64_t now_col) {
     int64_t t = now(CLOCK_MONOTONIC);
+    if (secs > 0.03) secs = 0.03;               /* it was asleep: this is the first frame */
     for (int a = 0; a < 4; a++) {
-        if (!z.held[a]) continue;
-        if (t - z.held_seen[a] > (z.t.kbd ? 1200 : 150) * MS) { z.held[a] = 0; continue; }   /* let go */
-        if (t - z.held_at[a] < 150 * MS) continue;                         /* a tap, so far */
+        if (t - z.held_seen[a] > (z.t.kbd ? 1200 : 150) * MS) z.held[a] = 0;       /* let go */
+        if (!z.held[a] && z.owed[a] <= 0) continue;
+        double by = SPEED * secs * (z.owed[a] > TAP ? z.owed[a] / TAP : 1);     /* many taps: faster */
+        if (!z.held[a] && by > z.owed[a]) by = z.owed[a];
+        z.owed[a] = z.owed[a] > by ? z.owed[a] - by : 0;
         if (a == UP || a == DOWN) {
-            z.vt += (a == UP ? -1 : 1) * z.h.h * SPEED * secs;
+            z.vt += (a == UP ? -1 : 1) * z.h.h * by;
             z.fit = 0;
         } else {
             if (a == LEFT) history();
-            if (!z.live) z.et += (a == LEFT ? -1 : 1) * z.h.w * SPEED * secs;
+            if (!z.live) z.et += (a == LEFT ? -1 : 1) * z.h.w * by;
         }
     }
     if (!z.live) {
@@ -770,7 +1081,10 @@ static void scroll(void) {
     if (z.rebuild) return;
     int target = (int)lround(z.vt);
     if (target < 0 || target > z.h.hb - z.h.h) {
+        double top = z.h.top - z.h.view * z.h.dp;
         center(z.h.top - (z.vt + z.h.h / 2.0) * z.h.dp);
+        long v = lround((z.h.top - top) / z.h.dp);      /* it glides on from where it was */
+        if (v >= 0 && v <= z.h.hb - z.h.h) z.h.view = (int)v;
         return;
     }
     int d = target - z.h.view;
@@ -838,7 +1152,8 @@ static void usage(FILE *f) {
                "  -d ms   time per column (default 100)\n"
                "  -r x    replay speed (default 1)\n"
                "keys:  q quit, arrows pan (hold to keep going), + - time zoom, [ ] price zoom,\n"
-               "       f back to now and fit the price, space pause, , . slower/faster (replay)\n");
+               "       f back to now and fit the price, space pause, , . slower/faster (replay)\n"
+               "mouse: drag to pan, scroll to zoom time, ctrl+scroll or scroll on the axis for price\n");
 }
 
 int main(int argc, char **argv) {
@@ -893,15 +1208,12 @@ int main(int argc, char **argv) {
     while (!quit) {
         int64_t t = now(CLOCK_MONOTONIC);
         int moving = !z.loading && (z.dirty || z.h.view != lround(z.vt) || z.end != llround(z.et) || z.held[0] ||
-                                    z.held[1] || z.held[2] || z.held[3] || (z.replay ? !z.paused : z.synced));
+                                    z.held[1] || z.held[2] || z.held[3] || z.owed[0] > 0 || z.owed[1] > 0 ||
+                                    z.owed[2] > 0 || z.owed[3] > 0 || (z.replay ? !z.paused : z.synced));
         int wait = moving ? (int)((z.drawn_at + 4 * MS - t) / MS) : 250;
         struct pollfd p[2] = { { 0, POLLIN, 0 }, { z.fd, POLLIN, 0 } };
         poll(p, z.fd >= 0 ? 2 : 1, wait < 0 ? 0 : wait > 250 ? 250 : wait);
-        if (p[0].revents & POLLIN) {
-            char k[64];
-            ssize_t n = read(0, k, sizeof k);
-            if (n > 0) keys(k, (size_t)n);
-        }
+        if (p[0].revents & POLLIN) read_keys();
         if (z.fd >= 0 && p[1].revents) live_read();
         t = now(CLOCK_MONOTONIC);
         if (!z.replay && z.fd < 0 && t >= z.retry_at && (z.fd = dial()) < 0) z.retry_at = t + 1000 * MS;
@@ -931,11 +1243,10 @@ int main(int argc, char **argv) {
         if (!isnan(mid) && !z.h.top) { fit_price(mid, z.h.h); layout(); z.refit = 1; }
         if (z.h.top && !z.rebuild) scroll();
         if (z.rebuild) {
-            heat_rebuild(&z.h, &z.tape, z.upto, z.end);
-            z.rebuild = 0;
-            z.dirty = 1;
+            rebuild();
             z.ref_at = t;                       /* it picked its colour scale */
         }
+        z.by_hand = 0;
         if (t - z.ref_at > 1000 * MS) {          /* colour scale: checked every second, changed rarely */
             z.ref_at = t;
             if (heat_set_ref(&z.h, heat_sample_ref(&z.h))) z.dirty = 1;
