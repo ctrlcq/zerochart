@@ -656,6 +656,10 @@ static int apply(struct heat *h, const struct tape *t, size_t n, int64_t end, in
         if (k > end) break;
         h->clock = clock;
         if (k > h->k) advance_to(h, k, from);
+        else if (k < h->k && a != ZQ_T) {       /* it came late: the columns since then need it too */
+            h->k = k;
+            if (k < from) from = k > end - h->w ? k : end - h->w + 1;
+        }
         if (a == ZQ_R) ladder_clear(&h->book), forget(h);
         else if (a == ZQ_A || a == ZQ_M || a == ZQ_C) {
             int64_t i = ladder_set(&h->book, zq_side(e), e->price, a == ZQ_C ? 0 : (float)e->size);

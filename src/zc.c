@@ -227,6 +227,8 @@ static struct {
     size_t len, cap;
     uint64_t seq;
     int64_t retry_at, heard_at, pending_recv, pending_exch, last_ts, last_arrival;
+    int64_t ahead, fast[2], fast_at;    /* the exchange's clock minus ours, see clock_live */
+    int timed;
 
     /* replay */
     struct zq_data file;
@@ -359,6 +361,30 @@ static void lost(const char *why) {
     loaded();
 }
 
+/* The right edge is the time at the exchange: ours plus `ahead`. Some messages take longer to get
+ * here than others, so that goes by the fastest ones, of the last 5 to 10 seconds. Going by the
+ * newest made the chart jump back whenever one was slow. */
+#define FAST (5000 * MS)
+
+static void clock_heard(int64_t ts) {
+    int64_t d = ts - z.heard_at;
+    if (!z.timed) z.fast[0] = z.fast[1] = z.ahead = d, z.timed = 1;
+    if (z.heard_at - z.fast_at > FAST) z.fast[0] = z.fast[1], z.fast[1] = d, z.fast_at = z.heard_at;
+    if (d > z.fast[1]) z.fast[1] = d;
+    if (d > z.ahead) z.ahead = d;               /* so what came in shows right away */
+}
+
+/* t is now, passed is since the last time. Slower messages lately: it runs 5% slower until it fits,
+ * which nobody sees, and never goes back. */
+static int64_t clock_live(int64_t t, int64_t passed) {
+    int64_t fast = z.fast[0] > z.fast[1] ? z.fast[0] : z.fast[1], wall = now(CLOCK_REALTIME), quiet = wall - z.last_arrival;
+    if (!z.last_ts) return 0;
+    if (!z.timed) z.ahead = wall - t;           /* only history so far: our own clock is close */
+    else if (z.ahead > fast) z.ahead -= z.ahead - fast < passed / 20 ? z.ahead - fast : passed / 20;
+    int64_t c = t + z.ahead - (quiet > STALE ? quiet - STALE : 0);
+    return c > z.last_ts ? c : z.last_ts;
+}
+
 /* History starts with the full book at some point. After a reconnect that's before we lost the
  * relay, so it replaces the end of the tape, and the hole's gone. */
 static void history_from(int64_t ts) {
@@ -391,8 +417,11 @@ static void frame(const struct zq_frame *f, const char *p) {
     z.seq = f->seq;
     if (tape_add(&z.tape, (const struct zq_event *)p, f->count)) { lost("out of memory"); return; }
     const struct zq_event *e = z.tape.ev + z.tape.n - f->count;     /* p may not be aligned */
-    for (uint32_t i = 0; i < f->count; i++)
-        if (e[i].ts > z.last_ts) z.last_ts = e[i].ts;
+    int64_t ts = e[0].ts;
+    for (uint32_t i = 1; i < f->count; i++)
+        if (e[i].ts > ts) ts = e[i].ts;
+    if (ts > z.last_ts) z.last_ts = ts;
+    if (!old && !(zq_flags(e) & ZQ_SNAPSHOT)) clock_heard(ts);
     z.last_arrival = now(CLOCK_REALTIME);
     if (!old || z.last_arrival - z.last_ts < 1000 * MS) loaded();       /* live, or as good as */
     if (!old && !z.pending_recv && !(zq_flags(e) & ZQ_SNAPSHOT)) {      /* the oldest frame not on screen yet */
@@ -1704,8 +1733,7 @@ int main(int argc, char **argv) {
             clock = z.vnow;
         } else {
             z.upto = z.tape.n;
-            int64_t since = now(CLOCK_REALTIME) - z.last_arrival;
-            clock = z.last_ts ? z.last_ts + (since < STALE ? since : STALE) : 0;
+            clock = clock_live(t, t - z.nav_at);
             /* a relay with nothing to say still says so every second, or is trying to reach Binance */
             if (z.fd >= 0 && t - z.heard_at > 15000 * MS) lost("relay silent");
         }

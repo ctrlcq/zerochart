@@ -85,7 +85,7 @@ int main(int argc, char **argv) {
         struct span what[2];
         struct marks mk = { 0 };
         uint8_t *tile = calloc((size_t)128 * a.h, 4);
-        size_t off = 0, sums = 0;
+        size_t off = 0, sums = 0, lates = 0;
         heat_rebuild(&a, &own, own.n, prev);
         heat_compose(&a, what);
         b.ref = a.ref;
@@ -117,6 +117,19 @@ int main(int argc, char **argv) {
             if (end > hi) end = hi;
             int small = llabs(end - a.k) <= 40 && a.slot_k[a.k % a.w] == a.k;
             if (rand() % 2) heat_goto(&a, &own, own.n, end + (rand() % 2 ? 1 : -1) * (1 + rand() % 30));
+            if (end > a.k && rand() % 2) {         /* or the last bit of it comes in late, a message at a time */
+                int64_t late = end - rand() % 60;
+                size_t c = 0, e;
+                while (c < own.n && own.ev[c].ts / dt < late) c++;
+                int reset = 0;                  /* zc draws it all again after one of those */
+                for (e = c; e < own.n && own.ev[e].ts / dt <= end; e++) reset |= zq_action(&own.ev[e]) == ZQ_R;
+                if (!reset && c && c < e) {
+                    heat_cut(&a, c);            /* it hasn't seen any of it yet */
+                    heat_rebuild(&a, &own, c, end);
+                    small = 0;
+                    for (; c < e; c += 1 + (size_t)(rand() % 2000)) heat_goto(&a, &own, c, end), lates++;
+                }
+            }
             heat_goto(&a, &own, own.n, end);       /* sometimes twice before a frame, like zc gliding */
             int all = heat_compose(&a, what) == 2;
             size_t n = (size_t)a.w * a.hb * 3, diff = 0, stride = (size_t)a.w * 3;
@@ -193,9 +206,9 @@ int main(int argc, char **argv) {
         }
         long each = seen ? (long)(sent / seen) : 0;     /* a step of up to 40 columns has to stay cheap */
         if (each > 150 || off || sums) bad++;
-        printf("dt %4lld ms, bands of %4lld ticks, %d px: %d jumps, %zu checkpoints, %zu events trimmed, %ld of %d columns "
-               "sent a step, %zu sums off, %zu marks off, %d wrong\n", (long long)(dt / 1000000), (long long)a.band, a.px,
-               jumps, a.ncp, lost, each, a.w, sums, off, bad);
+        printf("dt %4lld ms, bands of %4lld ticks, %d px: %d jumps, %zu late, %zu checkpoints, %zu events trimmed, "
+               "%ld of %d columns sent a step, %zu sums off, %zu marks off, %d wrong\n", (long long)(dt / 1000000),
+               (long long)a.band, a.px, jumps, lates, a.ncp, lost, each, a.w, sums, off, bad);
         marks_free(&mk);
         free(tile);
         heat_free(&a);
