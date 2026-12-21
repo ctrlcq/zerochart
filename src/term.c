@@ -15,8 +15,6 @@
 
 static struct termios saved;
 
-static void shm_name(const struct term *t, char *name) { snprintf(name, 64, "/zc-%d-%u", (int)getpid(), t->frame); }
-
 static void put(struct term *t, const void *p, size_t n) {
     if (t->out_len + n > t->out_cap) {
         size_t cap = t->out_cap ? t->out_cap : 1 << 16;
@@ -87,8 +85,6 @@ static int detect(struct term *t) {
 
     char r[512];
     size_t n = 0;
-    struct timespec start;
-    clock_gettime(CLOCK_MONOTONIC, &start);
     for (;;) {
         struct pollfd p = { 0, POLLIN, 0 };
         if (poll(&p, 1, 500) <= 0) break;
@@ -100,6 +96,7 @@ static int detect(struct term *t) {
         if (da && strchr(da, 'c')) break;
         if (n == sizeof r - 1) break;
     }
+    r[n] = 0;
     shm_unlink(name);            /* if the terminal read it, it's gone already */
     if (strstr(r, "i=31;OK")) return GFX_SHM;
     if (strstr(r, "i=32;OK")) return GFX_DIRECT;
@@ -117,72 +114,26 @@ int term_open(struct term *t) {
     tcsetattr(0, TCSAFLUSH, &raw);
     term_size(t);
     t->gfx = getenv("ZC_CELLS") ? GFX_NONE : detect(t);
-    term_printf(t, "\033[?1049h\033[?25l\033[2J");    /* own screen, no cursor */
+    /* own screen, no cursor, and no wrapping: text that hits the edge stops there instead of
+     * scrolling everything up */
+    term_printf(t, "\033[?1049h\033[?25l\033[?7l\033[2J");
     term_flush(t);
     return 0;
 }
 
 void term_close(struct term *t) {
-    if (t->gfx) term_printf(t, "\033_Ga=d,d=I,i=1\033\\");
-    term_printf(t, "\033[0m\033[?25h\033[?1049l");
+    term_printf(t, "\033[0m\033[?7h\033[?25h\033[?1049l");
     term_flush(t);
     tcsetattr(0, TCSAFLUSH, &saved);
-    if (t->gfx == GFX_SHM && t->canvas) {         /* prepared, never sent: nobody else will delete it */
-        char name[64];
-        shm_name(t, name);
-        munmap(t->canvas, t->canvas_cap);
-        shm_unlink(name);
-    } else {
-        free(t->canvas);
-    }
+    free(t->canvas);
+    free(t->pack);
     free(t->out);
 }
 
-/* A fresh shared memory object, its pages already faulted in so drawing never waits on the kernel. */
-static int shm_make(struct term *t, size_t need) {
-    char name[64];
-    t->frame++;
-    shm_name(t, name);
-    int fd = shm_open(name, O_CREAT | O_RDWR | O_EXCL, 0600);
-    if (fd >= 0 && !ftruncate(fd, (off_t)need)) {
-        void *m = mmap(NULL, need, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, 0);
-        close(fd);
-        if (m != MAP_FAILED) {
-            t->canvas = m;
-            t->canvas_cap = need;
-            return 0;
-        }
-    } else if (fd >= 0) {
-        close(fd);
-    }
-    shm_unlink(name);
-    t->canvas = NULL;
-    t->canvas_cap = 0;
-    return -1;
-}
-
-void term_prepare(struct term *t) {
-    if (t->gfx == GFX_SHM && !t->canvas && t->cw) shm_make(t, (size_t)t->cw * t->ch * 3);
-}
-
-/* With shm every frame is a fresh shared memory object: the terminal reads it, then deletes
- * it. term_prepare makes the next one ahead of time. */
 uint8_t *term_canvas(struct term *t, int w, int h) {
     size_t need = (size_t)w * h * 3;
     t->cw = w;
     t->ch = h;
-    if (t->gfx == GFX_SHM) {
-        if (t->canvas && t->canvas_cap == need) return t->canvas;
-        if (t->canvas) {                 /* prepared for another size */
-            char name[64];
-            shm_name(t, name);
-            munmap(t->canvas, t->canvas_cap);
-            shm_unlink(name);
-            t->canvas = NULL;
-        }
-        if (!shm_make(t, need)) return t->canvas;
-        t->gfx = GFX_DIRECT;            /* shm stopped working: send the pixels instead */
-    }
     if (need > t->canvas_cap) {
         free(t->canvas);
         t->canvas = malloc(need);
@@ -191,8 +142,9 @@ uint8_t *term_canvas(struct term *t, int w, int h) {
     return t->canvas;
 }
 
-static void present_cells(struct term *t) {
+void term_present_cells(struct term *t) {
     const uint8_t *c = t->canvas;
+    if (!c) return;
     int last_fg = -1, last_bg = -1;
     for (int r = 0; r < t->ch / 2; r++) {
         term_printf(t, "\033[%d;1H", r + 1);
@@ -209,34 +161,67 @@ static void present_cells(struct term *t) {
     term_printf(t, "\033[0m");
 }
 
-void term_present(struct term *t) {
-    if (!t->canvas) return;
-    if (t->gfx == GFX_NONE) { present_cells(t); return; }
-    if (t->gfx == GFX_SHM) {
-        char name[64], b64[128];
-        shm_name(t, name);
-        b64[base64((const uint8_t *)name, strlen(name), b64)] = 0;
-        term_printf(t, "\033[H\033_Ga=T,f=24,s=%d,v=%d,t=s,S=%zu,i=1,p=1,q=2,C=1;%s\033\\", t->cw, t->ch,
-                    t->canvas_cap, b64);
-        munmap(t->canvas, t->canvas_cap);
-        t->canvas = NULL;
-        t->canvas_cap = 0;
-        return;
+/* Big ones go through shared memory: the terminal reads it and deletes it. */
+static int send_shm(struct term *t, const char *head, const uint8_t *rgb, size_t stride, int w, int h) {
+    size_t row = (size_t)w * 3, n = row * h;
+    char name[64], b64[128];
+    snprintf(name, sizeof name, "/zc-%d-%u", (int)getpid(), ++t->shm_n);
+    int fd = shm_open(name, O_CREAT | O_RDWR | O_EXCL, 0600);
+    if (fd < 0) return -1;
+    uint8_t *m = MAP_FAILED;
+    if (!ftruncate(fd, (off_t)n)) m = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) {
+        shm_unlink(name);
+        return -1;
     }
-    /* direct: base64 in chunks of 4096 */
-    size_t n = (size_t)t->cw * t->ch * 3;
-    char chunk[4100];
-    term_printf(t, "\033[H");
+    for (int y = 0; y < h; y++) memcpy(m + y * row, rgb + y * stride, row);
+    munmap(m, n);
+    b64[base64((const uint8_t *)name, strlen(name), b64)] = 0;
+    term_printf(t, "\033_G%s,t=s,S=%zu;%s\033\\", head, n, b64);
+    return 0;
+}
+
+void term_image(struct term *t, unsigned id, const uint8_t *rgb, size_t stride, int w, int h, int edit, int x, int y) {
+    if (w <= 0 || h <= 0) return;
+    char head[128];
+    if (edit) snprintf(head, sizeof head, "a=f,i=%u,r=1,x=%d,y=%d,s=%d,v=%d,f=24,q=2", id, x, y, w, h);
+    else snprintf(head, sizeof head, "a=t,i=%u,s=%d,v=%d,f=24,q=2", id, w, h);
+    size_t row = (size_t)w * 3, n = row * h;
+    if (t->gfx == GFX_SHM && n >= 1 << 16) {
+        if (!send_shm(t, head, rgb, stride, w, h)) return;
+        t->gfx = GFX_DIRECT;            /* shm stopped working: send the pixels instead */
+    }
+    if (n > t->pack_cap) {
+        free(t->pack);
+        t->pack = malloc(n);
+        t->pack_cap = t->pack ? n : 0;
+        if (!t->pack) return;
+    }
+    for (int r = 0; r < h; r++) memcpy(t->pack + r * row, rgb + r * stride, row);
+    char chunk[4100];                   /* base64 in chunks of 4096 */
     for (size_t off = 0; off < n;) {
         size_t raw = n - off > 3072 ? 3072 : n - off;
-        size_t len = base64(t->canvas + off, raw, chunk);
+        size_t len = base64(t->pack + off, raw, chunk);
         int first = off == 0;
         off += raw;
-        if (first)
-            term_printf(t, "\033_Ga=T,f=24,s=%d,v=%d,i=1,p=1,q=2,C=1,m=%d;", t->cw, t->ch, off < n);
-        else
-            term_printf(t, "\033_Gm=%d;", off < n);
+        if (first) term_printf(t, "\033_G%s,m=%d;", head, off < n);
+        else term_printf(t, "\033_Gm=%d;", off < n);
         put(t, chunk, len);
         put(t, "\033\\", 2);
     }
 }
+
+void term_place(struct term *t, unsigned id, unsigned pid, int col, int row, int X, int Y, int sx, int sy, int sw,
+                int sh, int z) {
+    if (sw <= 0 || sh <= 0) {           /* 0 would mean "all of it" */
+        term_unplace(t, id, pid);
+        return;
+    }
+    term_printf(t, "\033[%d;%dH\033_Ga=p,i=%u,p=%u,x=%d,y=%d,w=%d,h=%d,X=%d,Y=%d,z=%d,C=1,q=2\033\\", row, col, id, pid,
+                sx, sy, sw, sh, X, Y, z);
+}
+
+void term_unplace(struct term *t, unsigned id, unsigned pid) { term_printf(t, "\033_Ga=d,d=i,i=%u,p=%u,q=2\033\\", id, pid); }
+
+void term_forget(struct term *t, unsigned id) { term_printf(t, "\033_Ga=d,d=I,i=%u,q=2\033\\", id); }

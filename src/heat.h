@@ -35,7 +35,11 @@ struct heat {
     int view;                   /* the row at the top of the screen */
     float ref;                  /* this much liquidity is full colour */
     float *cell;                /* liquidity: hb per slot */
-    uint8_t *pix;               /* the same, coloured: hb rows of w RGB pixels, ready to copy */
+    uint8_t *pix;               /* the same, coloured: hb rows of w RGB pixels */
+    uint8_t *comp;              /* what's drawn: pix, best bid/ask lines and trades. Same layout */
+    float dot;                  /* trade dot size, px */
+    int64_t dirty_lo, dirty_hi; /* columns comp is out of date for */
+    int all_dirty;
     int16_t *best_row[2];       /* best bid / ask row per slot, -1 when not kept */
     int64_t *slot_k;            /* which column each slot holds */
     int64_t k;                  /* the newest column */
@@ -62,3 +66,5 @@ double heat_mid(const struct heat *h);
 /* New colour scale if it's off by enough to see. 1 if it changed (everything got recoloured). */
 int heat_set_ref(struct heat *h, float ref);
 float heat_sample_ref(const struct heat *h);
+/* Bring comp up to date. 0: nothing changed, 1: columns *lo..*hi did, 2: all of it did. */
+int heat_compose(struct heat *h, int64_t *lo, int64_t *hi);

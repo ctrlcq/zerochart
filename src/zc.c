@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -14,10 +15,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "font.h"
 #include "heat.h"
 #include "term.h"
 
-#define VERSION "0.0.2"
+#define VERSION "0.0.3"
 #define MS 1000000LL
 
 static volatile sig_atomic_t resized = 1, quit;
@@ -30,45 +32,24 @@ static int64_t now(clockid_t c) {
     return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
-/* ---- a tiny pixel font, for the axis: small, and it sits exactly on its price */
+/* ---- the axis: digits from a real font (font.h), each label exactly on its price */
 
-#define GW 5
-#define GH 9
-static const char *const GLYPHS = "0123456789.-:";
-static const char *const FONT[13][GH] = {
-    { ".###.", "#...#", "#...#", "#..##", "#.#.#", "##..#", "#...#", "#...#", ".###." },
-    { "..#..", ".##..", "#.#..", "..#..", "..#..", "..#..", "..#..", "..#..", "#####" },
-    { ".###.", "#...#", "....#", "....#", "...#.", "..#..", ".#...", "#....", "#####" },
-    { ".###.", "#...#", "....#", "....#", "..##.", "....#", "....#", "#...#", ".###." },
-    { "...#.", "..##.", ".#.#.", "#..#.", "#..#.", "#####", "...#.", "...#.", "...#." },
-    { "#####", "#....", "#....", "####.", "....#", "....#", "....#", "#...#", ".###." },
-    { ".###.", "#...#", "#....", "#....", "####.", "#...#", "#...#", "#...#", ".###." },
-    { "#####", "....#", "....#", "...#.", "...#.", "..#..", "..#..", ".#...", ".#..." },
-    { ".###.", "#...#", "#...#", "#...#", ".###.", "#...#", "#...#", "#...#", ".###." },
-    { ".###.", "#...#", "#...#", "#...#", ".####", "....#", "....#", "#...#", ".###." },
-    { ".....", ".....", ".....", ".....", ".....", ".....", ".....", "##...", "##..." },
-    { ".....", ".....", ".....", ".....", ".###.", ".....", ".....", ".....", "....." },
-    { ".....", ".....", "..#..", "..#..", ".....", ".....", "..#..", "..#..", "....." },
-};
+static const uint8_t AXIS_BG[3] = { 13, 15, 20 }, AXIS_FG[3] = { 125, 133, 145 }, MID_BG[3] = { 205, 212, 218 },
+                     MID_FG[3] = { 13, 15, 20 };
 
-static int text_width(const char *s, int scale) {
-    int w = 0;
-    for (; *s; s++) w += (*s == '.' ? 3 : GW + 1) * scale;
-    return w;
-}
-
-static void text(uint8_t *px, int cw, int ch, int x, int y, const char *s, const uint8_t *c, int scale) {
-    for (; *s; s++) {
-        const char *g = strchr(GLYPHS, *s);
-        if (!g) { x += (GW + 1) * scale; continue; }
-        const char *const *rows = FONT[g - GLYPHS];
-        for (int r = 0; r < GH * scale; r++)
-            for (int q = 0; q < GW * scale; q++) {
-                int X = x + q, Y = y + r;
-                if (rows[r / scale][q / scale] != '#' || X < 0 || Y < 0 || X >= cw || Y >= ch) continue;
-                memcpy(px + ((size_t)Y * cw + X) * 3, c, 3);
+static void text(uint8_t *px, int cw, int ch, int x, int y, const char *s, const uint8_t *c, const struct font *f) {
+    for (; *s; s++, x += f->w) {
+        const char *g = strchr(FONT_CHARS, *s);
+        if (!g) continue;
+        const char *a = f->g[g - FONT_CHARS];
+        for (int r = 0; r < f->h; r++)
+            for (int q = 0; q < f->w; q++) {
+                int v = a[r * f->w + q], X = x + q, Y = y + r;
+                v = v <= '9' ? v - '0' : v - 'a' + 10;              /* coverage, 0 to 15 */
+                if (!v || X < 0 || Y < 0 || X >= cw || Y >= ch) continue;
+                uint8_t *p = px + ((size_t)Y * cw + X) * 3;
+                for (int i = 0; i < 3; i++) p[i] = (uint8_t)(p[i] + (c[i] - p[i]) * v / 15);
             }
-        x += (*s == '.' ? 3 : GW + 1) * scale;
     }
 }
 
@@ -93,117 +74,64 @@ static int decimals(double step, int max) {
     return d;
 }
 
-/* ---- painting */
+static int tick_len(const struct font *f) { return f->w / 2 + 1; }
+static int axis_width(const struct font *f, int digits) { return tick_len(f) + 4 + digits * f->w + 8; }
 
-static void blend(uint8_t *px, int cw, int ch, int x, int y, const uint8_t *c, float a) {
-    if (x < 0 || y < 0 || x >= cw || y >= ch) return;
-    uint8_t *p = px + ((size_t)y * cw + x) * 3;
-    for (int i = 0; i < 3; i++) p[i] = (uint8_t)(p[i] + (c[i] - p[i]) * a);
-}
-
-static const uint8_t AXIS_BG[3] = { 13, 15, 20 }, AXIS_FG[3] = { 120, 128, 140 }, MID_BG[3] = { 205, 212, 218 },
-                     MID_FG[3] = { 13, 15, 20 }, BUY[3] = { 120, 255, 170 }, SELL[3] = { 255, 105, 105 },
-                     LINE[2][3] = { { 60, 220, 120 }, { 240, 80, 80 } };
-
-/* The coloured heatmap is ready-made, so this is mostly copying: two pieces a row, since its
- * columns are a ring. Then lines and trades on top. */
-static void paint(uint8_t *px, int cw, const struct heat *h) {
-    int w = h->w, rows = h->h;
-    size_t s0 = (size_t)((h->k + 1) % w), right = (size_t)w - s0;
-    for (int y = 0; y < rows; y++) {
-        uint8_t *dst = px + (size_t)y * cw * 3;
-        const uint8_t *src = h->pix + (size_t)(h->view + y) * w * 3;
-        memcpy(dst, src + s0 * 3, right * 3);
-        memcpy(dst + right * 3, src, s0 * 3);
-        for (int x = w; x < cw; x++) memcpy(dst + (size_t)x * 3, AXIS_BG, 3);
-    }
-    for (int s = 0; s < 2; s++)
-        for (int x = 0, prev = -1; x < w; x++) {
-            int64_t k = h->k - (w - 1) + x, slot = k % w;
-            int r = k >= 0 && h->slot_k[slot] == k && h->best_row[s][slot] >= 0 ? h->best_row[s][slot] - h->view : -1;
-            if (r < 0 || r >= rows) { prev = -1; continue; }
-            int a = prev < 0 ? r : prev < r ? prev : r, b = prev < 0 ? r : prev > r ? prev : r;
-            for (int y = a; y <= b; y++) blend(px, cw, rows, x, y, LINE[s], 1);
-            prev = r;
-        }
-}
-
-static void paint_dots(uint8_t *px, int cw, const struct heat *h, float dot) {
-    int w = h->w, rows = h->h;
-    int64_t first = h->k - (w - 1);
-    size_t lo = 0, hi = h->ndots;           /* dots are in column order: skip what scrolled off */
-    while (lo < hi) {
-        size_t m = (lo + hi) / 2;
-        if (h->dots[m].col < first - 8) lo = m + 1;
-        else hi = m;
-    }
-    /* a pie: green for the share bought aggressively, red for sold, clockwise from the top.
-     * Which side of the split a pixel is on is a cross product, no angles. */
-    for (size_t i = lo; i < h->ndots; i++) {
-        const struct dot *d = &h->dots[i];
-        float total = d->buy + d->sell, x = (float)(d->col - first), y = (float)((h->top - d->price) / h->dp - h->view);
-        float r = dot * cbrtf(total / d->scale) * .5f;
-        r = r < dot * .6f ? dot * .6f : r > dot * 4 ? dot * 4 : r;
-        if (x - r >= w || y + r < 0 || y - r >= rows) continue;
-        float bought = d->buy / total, a = bought * 6.2831853f, sx = sinf(a), sy = -cosf(a);
-        float in2 = (r - .5f) * (r - .5f), out2 = (r + .5f) * (r + .5f);
-        float ring2 = r >= 2.5f ? (r - 1) * (r - 1) : out2;         /* a 1 px dark rim, if there's room */
-        int R = (int)ceilf(r + 1), X = (int)x, Y = (int)y;
-        for (int dy = -R; dy <= R; dy++)
-            for (int dx = -R; dx <= R; dx++) {
-                float d2 = (float)(dx * dx + dy * dy);
-                if (d2 >= out2 || X + dx >= w) continue;
-                int buy;
-                if (bought >= 1) buy = 1;
-                else if (bought <= 0) buy = 0;
-                else {
-                    int right = dx > 0 || (dx == 0 && dy < 0);         /* clockwise from the top by < 180° */
-                    float cr = dx * sy - dy * sx;                      /* > 0: before the split */
-                    buy = a <= 3.14159265f ? right && cr > 0 : right || cr > 0;
-                }
-                const uint8_t *c = buy ? BUY : SELL;
-                uint8_t edge[3] = { (uint8_t)(c[0] / 3), (uint8_t)(c[1] / 3), (uint8_t)(c[2] / 3) };
-                float cover = d2 <= in2 ? 1 : r + .5f - sqrtf(d2);   /* soft only on the rim */
-                blend(px, cw, rows, X + dx, Y + dy, d2 > ring2 ? edge : c, cover * .9f);
-            }
-    }
-}
-
-/* Labels on round prices, and the mid in a box, exactly where they are. */
-static void axis(uint8_t *px, int cw, const struct heat *h, double mid, int precision, int scale) {
-    int rows = h->h, gh = GH * scale;
-    double top = h->top - h->view * h->dp, step = nice_step(h->dp, gh * 3.5, h->book.tick);
+/* Labels from x0 on, for a picture whose row 0 is price `top`. */
+static void axis_labels(uint8_t *px, int cw, int ch, int x0, double top, double dp, double tick, int precision,
+                        const struct font *f) {
+    double step = nice_step(dp, f->h * 4.0, tick);
     int d = decimals(step, precision);
     char s[32];
-    for (double p = floor(top / step) * step; (top - p) / h->dp < rows; p -= step) {
-        int y = (int)((top - p) / h->dp);
-        if (y < 0 || (!isnan(mid) && fabs(y - (top - mid) / h->dp) < gh * 1.5)) continue;   /* under the mid's box */
-        rect(px, cw, rows, h->w, y, 4 * scale, scale, AXIS_FG);
+    for (double p = floor(top / step) * step; (top - p) / dp < ch; p -= step) {
+        int y = (int)((top - p) / dp);
+        if (y < 0) continue;
+        rect(px, cw, ch, x0, y, tick_len(f), 1, AXIS_FG);
         snprintf(s, sizeof s, "%.*f", d, p);
-        text(px, cw, rows, h->w + 7 * scale, y - gh / 2, s, AXIS_FG, scale);
+        text(px, cw, ch, x0 + tick_len(f) + 4, y - f->h / 2, s, AXIS_FG, f);
     }
-    if (isnan(mid)) return;
-    int y = (int)((top - mid) / h->dp);
-    if (y < 0 || y >= rows) return;
-    snprintf(s, sizeof s, "%.*f", precision, mid);
-    rect(px, cw, rows, h->w, y - gh / 2 - 2 * scale, cw - h->w, gh + 4 * scale, MID_BG);
-    text(px, cw, rows, h->w + 7 * scale, y - gh / 2, s, MID_FG, scale);
 }
 
-/* ---- latency, for the status bar */
+/* The mid's box, with some axis background above and below that hides labels it would hit. */
+static int box_height(const struct font *f) { return f->h * 3 + 6; }
 
-#define BUCKETS 100000
-struct hist { uint64_t n[BUCKETS + 1], total; };
-static void hist_add(struct hist *h, int64_t ns) {
-    int64_t i = ns < 0 ? 0 : ns / 100;          /* 0.1 µs buckets up to 10 ms */
-    h->n[i > BUCKETS ? BUCKETS : i]++;
-    h->total++;
+static void mid_label(uint8_t *px, int cw, int ch, int x0, int y, const char *s, const struct font *f) {
+    rect(px, cw, ch, x0, y - box_height(f) / 2, cw - x0, box_height(f), AXIS_BG);
+    rect(px, cw, ch, x0, y - (f->h + 6) / 2, cw - x0, f->h + 6, MID_BG);
+    text(px, cw, ch, x0 + tick_len(f) + 4, y - f->h / 2, s, MID_FG, f);
 }
-static double hist_p50(const struct hist *h) {
-    uint64_t want = (h->total + 1) / 2, seen = 0;
-    for (int i = 0; i <= BUCKETS; i++)
-        if ((seen += h->n[i]) >= want && want) return i * 100 + 50;
-    return 0;
+
+/* The heatmap's rows on screen, from its ring of columns: two copies a row. */
+static void paint(uint8_t *px, int cw, const struct heat *h) {
+    int w = h->w;
+    size_t s0 = (size_t)((h->k + 1) % w), right = (size_t)w - s0;
+    for (int y = 0; y < h->h; y++) {
+        uint8_t *dst = px + (size_t)y * cw * 3;
+        const uint8_t *src = h->comp + (size_t)(h->view + y) * w * 3;
+        memcpy(dst, src + s0 * 3, right * 3);
+        memcpy(dst + right * 3, src, s0 * 3);
+    }
+}
+
+/* ---- stats for the status bar: the middle of the last 512 */
+
+#define WIN 512
+struct win { float v[WIN]; int n, i; };
+static void win_add(struct win *w, double x) {
+    w->v[w->i] = (float)x;
+    w->i = (w->i + 1) % WIN;
+    if (w->n < WIN) w->n++;
+}
+static int cmp_float(const void *a, const void *b) {
+    float x = *(const float *)a, y = *(const float *)b;
+    return (x > y) - (x < y);
+}
+static double win_p50(const struct win *w) {
+    float c[WIN];
+    if (!w->n) return 0;
+    memcpy(c, w->v, (size_t)w->n * sizeof *c);
+    qsort(c, (size_t)w->n, sizeof *c, cmp_float);
+    return c[w->n / 2];
 }
 static const char *fmt_ns(double ns, char *b) {
     if (ns < 1e6) snprintf(b, 16, "%.0f µs", ns / 1e3);
@@ -217,12 +145,14 @@ static struct {
     struct term t;
     struct heat h;
     struct tape tape;
-    int ready, follow, dirty, rebuild, target, axis_cols, scale;
+    const struct font *font;
+    int ready, follow, dirty, rebuild, target, axis_cols;
     double tick;
     int64_t dt;                 /* -d */
     int precision;
-    char name[64], status[128];
-    int64_t ref_at, drawn_at;
+    char name[64], note[128], bar[1024], stats[512];
+    int64_t ref_at, drawn_at, stats_at;
+    struct win draw_w, screen_w, exch_w;
 
     /* live */
     const char *host, *port, *symbol;
@@ -231,7 +161,6 @@ static struct {
     size_t len, cap;
     uint64_t seq;
     int64_t retry_at, pending_recv, pending_exch, last_ts, last_arrival;
-    struct hist draw_h, screen_h, exch_h;
 
     /* replay */
     struct zq_data file;
@@ -303,19 +232,19 @@ static void lost(const char *why) {
     z.len = 0;
     z.synced = 0;
     z.retry_at = now(CLOCK_MONOTONIC) + 1000 * MS;
-    snprintf(z.status, sizeof z.status, "%s, reconnecting", why);
+    snprintf(z.note, sizeof z.note, "%s, reconnecting", why);
     z.dirty = 1;
 }
 
 static void frame(const struct zq_frame *f, const char *p) {
     if (f->type == ZQ_SYMBOL) set_symbol(p, f->count);
-    if (f->type == ZQ_ERROR) snprintf(z.status, sizeof z.status, "relay: %.*s", (int)(f->count > 100 ? 100 : f->count), p);
+    if (f->type == ZQ_ERROR) snprintf(z.note, sizeof z.note, "relay: %.*s", (int)(f->count > 100 ? 100 : f->count), p);
     if (f->type != ZQ_EVENTS || !f->count) return;
     const struct zq_event *e = (const struct zq_event *)p;
     if (!z.synced) {
         if (zq_action(e) != ZQ_R) return;
         z.synced = 1;
-        z.status[0] = 0;
+        z.note[0] = 0;
     } else if (f->seq != z.seq + 1) {
         lost("missed a frame");
         return;
@@ -358,80 +287,209 @@ static void live_read(void) {
     z.len -= off;
 }
 
-/* ---- drawing */
+/* ---- kitty: the terminal keeps the heatmap as strips SW columns wide. A frame sends only
+ * the columns that changed and moves the strips; scrolling up and down only moves them. */
+
+#define SW 64
+enum { IMG_AXIS = 2, IMG_MID = 3, IMG_STRIP = 100 };
+
+static struct {
+    int strips, split;          /* how many; the one the ring's seam cuts in two */
+    int64_t s0;                 /* slot of the oldest column, at the left edge */
+    int view, axis_view, mid_y, img_cols, ax_w;
+    double axis_top, axis_dp;
+    char mid[32];
+    uint8_t *axis, *box;
+} g;
+
+static void gfx_forget_all(void) {
+    for (int j = 0; j < g.strips; j++) term_forget(&z.t, IMG_STRIP + j);
+    term_forget(&z.t, IMG_AXIS);
+    term_forget(&z.t, IMG_MID);
+    g.strips = 0;
+    g.split = -1;
+}
+
+/* columns sx.. of a strip, sw wide, at x pixels from the left */
+static void strip_at(unsigned id, unsigned pid, int x, int sx, int sw) {
+    term_place(&z.t, id, pid, x / z.t.cell_w + 1, 1, x % z.t.cell_w, 0, sx, z.h.view, sw, z.h.h, 0);
+}
+
+static void gfx_draw(int what, int64_t lo, int64_t hi) {
+    struct heat *h = &z.h;
+    struct term *t = &z.t;
+    int w = h->w, n = (w + SW - 1) / SW, moved = 0;
+    size_t stride = (size_t)w * 3;
+    if (what == 2 || g.strips != n) {           /* everything, from scratch */
+        gfx_forget_all();
+        for (int j = 0; j < n; j++)
+            term_image(t, IMG_STRIP + j, h->comp + (size_t)j * SW * 3, stride, j * SW + SW <= w ? SW : w - j * SW, h->hb,
+                       0, 0, 0);
+        g.strips = n;
+        g.axis_top = NAN;
+        moved = 1;
+    } else if (what == 1) {                     /* only what changed: a column or a few */
+        if (hi - lo >= w) lo = hi - w + 1;
+        for (int64_t k = lo; k <= hi;) {
+            int slot = (int)(k % w), j = slot / SW, end = j * SW + SW < w ? j * SW + SW : w;
+            int run = end - slot < hi - k + 1 ? end - slot : (int)(hi - k + 1);
+            term_image(t, IMG_STRIP + j, h->comp + (size_t)slot * 3, stride, run, h->hb, 1, slot - j * SW, 0);
+            k += run;
+        }
+    }
+    int64_t s0 = (h->k + 1) % w;
+    if (moved || s0 != g.s0 || h->view != g.view) {
+        int split = -1;
+        for (int j = 0; j < n; j++) {
+            int a = j * SW, b = a + SW < w ? a + SW : w, s = (int)s0;
+            if (s > a && s < b) {               /* the newest columns wrap round to the right edge */
+                strip_at(IMG_STRIP + j, 1, 0, s - a, b - s);
+                strip_at(IMG_STRIP + j, 2, w - (s - a), 0, s - a);
+                split = j;
+            } else {
+                strip_at(IMG_STRIP + j, 1, (a - s + w) % w, 0, b - a);
+            }
+        }
+        if (g.split >= 0 && g.split != split) term_unplace(t, IMG_STRIP + g.split, 2);
+        g.split = split;
+        g.s0 = s0;
+        g.view = h->view;
+    }
+
+    /* the axis: drawn for all the rows kept, so scrolling only moves it */
+    if (h->top != g.axis_top || h->dp != g.axis_dp) {
+        rect(g.axis, g.ax_w, h->hb, 0, 0, g.ax_w, h->hb, AXIS_BG);
+        axis_labels(g.axis, g.ax_w, h->hb, 0, h->top, h->dp, h->book.tick, z.precision, z.font);
+        term_forget(t, IMG_AXIS);
+        term_image(t, IMG_AXIS, g.axis, (size_t)g.ax_w * 3, g.ax_w, h->hb, 0, 0, 0);
+        g.axis_top = h->top;
+        g.axis_dp = h->dp;
+        g.axis_view = -1;
+    }
+    if (h->view != g.axis_view) {
+        term_place(t, IMG_AXIS, 1, g.img_cols + 1, 1, 0, 0, 0, h->view, g.ax_w, h->h, 0);
+        g.axis_view = h->view;
+    }
+
+    /* the mid in a box: a tiny image of its own */
+    double mid = heat_mid(h);
+    char s[32] = "";
+    int bh = box_height(z.font), y = INT_MIN + 1;
+    if (!isnan(mid)) {
+        snprintf(s, sizeof s, "%.*f", z.precision, mid);
+        y = (int)((h->top - mid) / h->dp) - h->view - bh / 2;
+    }
+    if (strcmp(s, g.mid)) {
+        if (*s) {
+            mid_label(g.box, g.ax_w, bh, 0, bh / 2, s, z.font);
+            term_image(t, IMG_MID, g.box, (size_t)g.ax_w * 3, g.ax_w, bh, 0, 0, 0);
+        }
+        strcpy(g.mid, s);
+        g.mid_y = INT_MIN;
+    }
+    if (y != g.mid_y) {
+        if (*s && y >= 0 && y + bh <= h->h)
+            term_place(t, IMG_MID, 1, g.img_cols + 1, y / t->cell_h + 1, 0, y % t->cell_h, 0, 0, g.ax_w, bh, 1);
+        else
+            term_unplace(t, IMG_MID, 1);
+        g.mid_y = y;
+    }
+}
+
+/* no graphics: ▀ half blocks, the axis as text */
+static void cells_draw(void) {
+    struct term *t = &z.t;
+    uint8_t *px = term_canvas(t, z.h.w, z.h.h);
+    if (!px) return;
+    paint(px, z.h.w, &z.h);
+    term_present_cells(t);
+    if (!z.h.top) return;
+    double mid = heat_mid(&z.h), top = z.h.top - z.h.view * z.h.dp, step = nice_step(z.h.dp, 6, z.h.book.tick);
+    int img = t->cols - z.axis_cols, d = decimals(step, z.precision), mid_row = (int)((top - mid) / z.h.dp / 2);
+    for (int r = 0; r < t->rows - 1; r++) term_printf(t, "\033[%d;%dH\033[0m\033[K", r + 1, img + 1);
+    for (double p = floor(top / step) * step; (top - p) / z.h.dp < z.h.h; p -= step)
+        term_printf(t, "\033[%d;%dH\033[38;2;125;133;145m %.*f", (int)((top - p) / z.h.dp / 2) + 1, img + 1, d, p);
+    if (!isnan(mid) && mid_row >= 0 && mid_row < t->rows - 1)
+        term_printf(t, "\033[%d;%dH\033[1;38;2;13;15;20;48;2;205;212;218m %.*f \033[0m", mid_row + 1, img + 1,
+                    z.precision, mid);
+}
 
 static void layout(void) {
-    term_size(&z.t);
-    z.scale = z.t.cell_h >= 34 ? 2 : 1;
+    struct term *t = &z.t;
+    term_size(t);
+    z.font = &FONTS[t->cell_h >= 34];
     char probe[64];
     double mid = heat_mid(&z.h);
     int digits = snprintf(probe, sizeof probe, "%.*f", z.precision, isnan(mid) ? 100000.0 : mid);
-    if (z.t.gfx) {
-        int px = text_width(probe, z.scale) + 12 * z.scale;
-        z.axis_cols = (px + z.t.cell_w - 1) / z.t.cell_w;
-    } else {
-        z.axis_cols = digits + 2;
-    }
-    int cols = z.t.cols - z.axis_cols, rows = z.t.rows - 1;
+    z.axis_cols = t->gfx ? (axis_width(z.font, digits) + t->cell_w - 1) / t->cell_w : digits + 2;
+    int cols = t->cols - z.axis_cols, rows = t->rows - 1;
     if (cols < 4) cols = 4;
     if (rows < 2) rows = 2;
-    heat_resize(&z.h, z.t.gfx ? cols * z.t.cell_w : cols, z.t.gfx ? rows * z.t.cell_h : rows * 2);
+    heat_resize(&z.h, t->gfx ? cols * t->cell_w : cols, t->gfx ? rows * t->cell_h : rows * 2);
+    z.h.dot = t->gfx ? t->cell_h / 5.f : .7f;
+    if (t->gfx) {
+        gfx_forget_all();
+        g.img_cols = cols;
+        g.ax_w = z.axis_cols * t->cell_w;
+        g.axis = realloc(g.axis, (size_t)g.ax_w * z.h.hb * 3);
+        g.box = realloc(g.box, (size_t)g.ax_w * box_height(z.font) * 3);
+        g.axis_top = NAN;
+        g.mid[0] = 0;
+        g.mid_y = INT_MIN;
+    }
+    term_printf(t, "\033[0m\033[2J");
+    z.bar[0] = 0;
     center(!isnan(mid) ? mid : 0);
     if (isnan(mid)) z.h.top = 0;
 }
 
+/* Written only when it changes. The numbers in it change 4 times a second. */
 static void status(struct term *t) {
-    char a[16], b[16], c[16];
-    const char *bg = "\033[48;2;17;20;27m", *dim = "\033[38;2;140;148;160m", *sep = "\033[38;2;60;66;78m \xe2\x94\x82 ";
-    term_printf(t, "\033[%d;1H%s\033[K %s\033[1;38;2;225;230;235m%s\033[22m%s", t->rows, bg, dim, z.name, sep);
-    if (z.replay)
-        term_printf(t, "%sreplay %gx%s", dim, z.speed, z.paused ? (z.upto == z.tape.n ? ", end" : ", paused") : "");
-    else
-        term_printf(t, "%slive%s%sexchange to screen %s%srelay to screen %s", dim, sep, dim,
-                    fmt_ns(hist_p50(&z.exch_h) * 1000, a), sep, fmt_ns(hist_p50(&z.screen_h), b));
-    term_printf(t, "%s%s%g ms a column%s%sdraw %s", sep, dim, z.h.dt / 1e6, sep, dim, fmt_ns(hist_p50(&z.draw_h), c));
-    term_printf(t, "%s\033[38;2;95;102;115m%s\033[0m", sep,
-                z.status[0] ? z.status : "q  +- time  [] price  \xe2\x86\x91\xe2\x86\x93 pan  f follow  space ,.");
+    int64_t n0 = now(CLOCK_MONOTONIC);
+    if (n0 - z.stats_at > 250 * MS || !z.stats[0]) {
+        char a[16], b[16], c[16];
+        const char *sep = "\033[38;2;60;66;78m \xe2\x94\x82 \033[38;2;140;148;160m";
+        if (z.replay)
+            snprintf(z.stats, sizeof z.stats, "replay %gx%s%s%g ms a column%sdraw %s", z.speed,
+                     z.paused ? (z.upto == z.tape.n ? ", end" : ", paused") : "", sep, z.h.dt / 1e6, sep,
+                     fmt_ns(win_p50(&z.draw_w), c));
+        else
+            snprintf(z.stats, sizeof z.stats, "live%sexchange to screen %s%srelay to screen %s%s%g ms a column%sdraw %s",
+                     sep, fmt_ns(win_p50(&z.exch_w), a), sep, fmt_ns(win_p50(&z.screen_w), b), sep, z.h.dt / 1e6, sep,
+                     fmt_ns(win_p50(&z.draw_w), c));
+        z.stats_at = n0;
+    }
+    char s[sizeof z.bar];
+    snprintf(s, sizeof s,
+             "\033[%d;1H\033[48;2;17;20;27m\033[K \033[1;38;2;225;230;235m%s\033[22;38;2;60;66;78m \xe2\x94\x82 "
+             "\033[38;2;140;148;160m%s\033[38;2;60;66;78m \xe2\x94\x82 \033[38;2;95;102;115m%s\033[0m",
+             t->rows, z.name, z.stats, z.note[0] ? z.note : "q  +- time  [] price  \xe2\x86\x91\xe2\x86\x93 pan  f follow  space ,.");
+    if (!strcmp(s, z.bar)) return;
+    strcpy(z.bar, s);
+    term_printf(t, "%s", s);
 }
 
 static void draw(void) {
-    int64_t t0 = now(CLOCK_MONOTONIC);
+    int64_t t0 = now(CLOCK_MONOTONIC), lo = 0, hi = -1;
     struct term *t = &z.t;
-    int cw = t->gfx ? t->cols * t->cell_w : z.h.w;
-    uint8_t *px = term_canvas(t, cw, z.h.h);
-    if (!px) return;
-    double mid = heat_mid(&z.h);
-    paint(px, cw, &z.h);
-    paint_dots(px, cw, &z.h, t->gfx ? t->cell_h / 5.f : .7f);
-    if (t->gfx && z.h.top) axis(px, cw, &z.h, mid, z.precision, z.scale);
+    int what = heat_compose(&z.h, &lo, &hi);
     term_printf(t, "\033[?2026h");          /* the terminal shows it all at once */
-    term_present(t);
-
-    if (!t->gfx && z.h.top) {               /* half blocks: the axis is text */
-        double top = z.h.top - z.h.view * z.h.dp, step = nice_step(z.h.dp, 6, z.h.book.tick);
-        int img = t->cols - z.axis_cols, d = decimals(step, z.precision), mid_row = (int)((top - mid) / z.h.dp / 2);
-        for (int r = 0; r < t->rows - 1; r++) term_printf(t, "\033[%d;%dH\033[0m\033[K", r + 1, img + 1);
-        for (double p = floor(top / step) * step; (top - p) / z.h.dp < z.h.h; p -= step)
-            term_printf(t, "\033[%d;%dH\033[38;2;120;128;140m %.*f", (int)((top - p) / z.h.dp / 2) + 1, img + 1, d, p);
-        if (!isnan(mid) && mid_row >= 0 && mid_row < t->rows - 1)
-            term_printf(t, "\033[%d;%dH\033[1;38;2;13;15;20;48;2;205;212;218m %.*f \033[0m", mid_row + 1, img + 1,
-                        z.precision, mid);
-    }
+    if (t->gfx) gfx_draw(what, lo, hi);
+    else cells_draw();
     status(t);
     term_printf(t, "\033[?2026l");
     term_flush(t);
 
     int64_t t1 = now(CLOCK_MONOTONIC);
-    hist_add(&z.draw_h, t1 - t0);
+    win_add(&z.draw_w, (double)(t1 - t0));
     if (z.pending_recv) {
         int64_t wall = now(CLOCK_REALTIME);
-        hist_add(&z.screen_h, wall - z.pending_recv);
-        hist_add(&z.exch_h, (wall - z.pending_exch) / 1000);     /* kept in µs: it's ~100 ms */
+        win_add(&z.screen_w, (double)(wall - z.pending_recv));
+        win_add(&z.exch_w, (double)(wall - z.pending_exch));
         z.pending_recv = 0;
     }
     z.drawn_at = t1;
     z.dirty = 0;
-    term_prepare(t);                        /* the next canvas, while nothing waits on it */
 }
 
 /* ---- keys */
@@ -456,6 +514,7 @@ static void key(const char *k, size_t n) {
             z.follow = 0;
             i += 2;
         }
+        z.stats[0] = 0;
         z.dirty = 1;
     }
 }
@@ -484,7 +543,9 @@ static int ppm(const char *out, int w, int h, double at) {
     int64_t end = z.tape.n ? z.tape.ev[0].ts + (int64_t)(at * 1e9) : 0;
     size_t upto = 0;
     while (upto < z.tape.n && (at <= 0 || z.tape.ev[upto].ts <= end)) upto++;
+    z.font = &FONTS[0];
     heat_resize(&z.h, w, h);
+    z.h.dot = h / 180.f;
     heat_advance(&z.h, &z.tape, upto);
     double mid = heat_mid(&z.h);
     if (isnan(mid)) { fprintf(stderr, "zc: no book at that point\n"); return 1; }
@@ -501,27 +562,25 @@ static int ppm(const char *out, int w, int h, double at) {
     heat_rebuild(&z.h, &z.tape, upto);
     int64_t t1 = now(CLOCK_MONOTONIC);
     heat_set_ref(&z.h, heat_sample_ref(&z.h));
-    int cw = w + text_width("100000.00", 1) + 14;
-    uint8_t *px = malloc((size_t)cw * h * 3);
-    int64_t t2 = now(CLOCK_MONOTONIC), part[3] = { 0 };
-    for (int i = 0; i < 100; i++) {
-        int64_t a = now(CLOCK_MONOTONIC);
-        paint(px, cw, &z.h);
-        int64_t b = now(CLOCK_MONOTONIC);
-        paint_dots(px, cw, &z.h, h / 180.f);
-        int64_t c = now(CLOCK_MONOTONIC);
-        axis(px, cw, &z.h, heat_mid(&z.h), z.precision, 1);
-        part[0] += b - a, part[1] += c - b, part[2] += now(CLOCK_MONOTONIC) - c;
-    }
+    int64_t a, b, t2 = now(CLOCK_MONOTONIC);
+    heat_compose(&z.h, &a, &b);
     int64_t t3 = now(CLOCK_MONOTONIC);
-    printf("zc: heatmap + lines %.3f ms, trades %.3f ms, axis %.3f ms\n", part[0] / 1e8, part[1] / 1e8, part[2] / 1e8);
+    char s[32];
+    snprintf(s, sizeof s, "%.*f", z.precision, heat_mid(&z.h));
+    int cw = w + axis_width(z.font, (int)strlen(s));
+    uint8_t *px = malloc((size_t)cw * h * 3);
+    double top = z.h.top - z.h.view * z.h.dp;
+    paint(px, cw, &z.h);
+    rect(px, cw, h, w, 0, cw - w, h, AXIS_BG);
+    axis_labels(px, cw, h, w, top, z.h.dp, z.h.book.tick, z.precision, z.font);
+    mid_label(px, cw, h, w, (int)((top - heat_mid(&z.h)) / z.h.dp), s, z.font);
     FILE *f = fopen(out, "wb");
     if (!f) return 1;
     fprintf(f, "P6\n%d %d\n255\n", cw, h);
     fwrite(px, 3, (size_t)cw * h, f);
     fclose(f);
-    printf("zc: %zu events, rebuild %.2f ms, frame %.3f ms (%dx%d)\n", upto, (double)(t1 - t0) / 1e6,
-           (double)(t3 - t2) / 100 / 1e6, cw, h);
+    printf("zc: %zu events, rebuild %.2f ms, drawing every column %.2f ms (%dx%d, %d rows kept)\n", upto,
+           (double)(t1 - t0) / 1e6, (double)(t3 - t2) / 1e6, cw, h, z.h.hb);
     free(px);
     return 0;
 }
@@ -531,6 +590,7 @@ static void usage(FILE *f) {
                "       zc file.zq                        replay a recording\n"
                "       zc -P out.ppm [-g WxH] [-a secs] [-d ms] file.zq   one frame to a file\n"
                "  -d ms   time per column (default 100)\n"
+               "  -r x    replay speed (default 1)\n"
                "keys:  q quit, + - time zoom, [ ] price zoom, up/down pan, f follow the price,\n"
                "       space pause, , . slower/faster (replay)\n");
 }
@@ -542,7 +602,7 @@ int main(int argc, char **argv) {
     z.host = "127.0.0.1";
     z.port = ZQ_PORT;
     z.fd = -1;
-    while ((opt = getopt(argc, argv, "h:p:P:g:a:d:v")) != -1) {
+    while ((opt = getopt(argc, argv, "h:p:P:g:a:d:r:v")) != -1) {
         switch (opt) {
         case 'h': z.host = optarg; break;
         case 'p': z.port = optarg; break;
@@ -550,13 +610,14 @@ int main(int argc, char **argv) {
         case 'g': sscanf(optarg, "%dx%d", &w, &h); break;
         case 'a': at = atof(optarg); break;
         case 'd': z.dt = (int64_t)(atof(optarg) * MS); break;
+        case 'r': z.speed = atof(optarg); break;
         case 'v': puts("zc " VERSION); return 0;
         default: usage(stderr); return 2;
         }
     }
     const char *arg = optind < argc ? argv[optind] : NULL;
     z.follow = 1;
-    z.speed = 1;
+    if (z.speed <= 0) z.speed = 1;
 
     if (arg && strstr(arg, ".zq")) {
         if (zq_load(&z.file, arg)) { fprintf(stderr, "zc: can't read %s\n", arg); return 1; }
@@ -579,7 +640,7 @@ int main(int argc, char **argv) {
     sa.sa_handler = on_quit;
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
-    snprintf(z.status, sizeof z.status, z.replay ? "" : "waiting for the book");
+    snprintf(z.note, sizeof z.note, z.replay ? "" : "waiting for the book");
     z.wall = now(CLOCK_MONOTONIC);
     if (z.replay && z.tape.n) z.vnow = z.tape.ev[0].ts;
 
@@ -632,6 +693,7 @@ int main(int argc, char **argv) {
         }
         if (z.dirty && now(CLOCK_MONOTONIC) - z.drawn_at >= 4 * MS) draw();
     }
+    if (z.t.gfx) gfx_forget_all();
     term_close(&z.t);
     heat_free(&z.h);
     return 0;
