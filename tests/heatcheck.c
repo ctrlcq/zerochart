@@ -126,11 +126,15 @@ int main(int argc, char **argv) {
                     for (int r = 0; r < a.hb; r++) memcpy(m + r * stride + k % a.w * 3, a.comp + r * stride + k % a.w * 3, 3);
             seen += small && !all;
             /* the newest column against the book: a band has everything from its price up to the next */
-            double full = 0, top = a.top / 0.01;
+            double full = 0, bids = 0, top = a.top / 0.01;
             for (int q = 0; q < a.nb && !a.stale; q++) {        /* just went back: it's not that column's book */
                 int64_t from = llround(top) - (q + 1) * a.band - a.book.base;
                 for (int64_t l = from < 0 ? 0 : from; l < from + a.band && l < a.book.n; l++)
-                    full += a.book.size[0][l] + a.book.size[1][l];
+                    full += a.book.size[0][l] + a.book.size[1][l], bids += a.book.size[0][l];
+                float side[2];
+                heat_sizes(&a, q, 1, side);         /* the ladder: which of it is bids */
+                sums += a.slot_k[a.k % a.w] == a.k && fabs(bids - side[0]) + fabs(full - bids - side[1]) > 2e-3 + full * 2e-5;
+                bids = 0;
                 float cell = a.cell[a.k % a.w * a.hb + q];
                 sums += fabs(full - cell) > 1e-3 + full * 1e-5;
                 full = 0;

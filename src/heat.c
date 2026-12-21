@@ -833,6 +833,34 @@ float heat_level_at(const struct heat *h, int64_t k, int row, int *side) {
     return h->cell[s * h->hb + row / h->px];
 }
 
+/* The band a price is in, 0 at the top. -1 above that. */
+static int band_at(const struct heat *h, double price) {
+    int64_t below = llround(h->top / h->book.tick) - llround(price / h->book.tick);
+    return below < 1 ? -1 : below > (int64_t)h->nb * h->band ? h->nb : (int)((below - 1) / h->band);
+}
+
+void heat_sizes(const struct heat *h, int i, int n, float side[2]) {
+    int64_t s = h->k % h->w;
+    side[ZQ_BID] = side[ZQ_ASK] = 0;
+    if (h->slot_k[s] != h->k) return;
+    const float *c = h->cell + s * h->hb;
+    double best[2] = { h->best_px[0][s], h->best_px[1][s] };
+    int bid = isnan(best[0]) ? h->nb : band_at(h, best[0]), ask = isnan(best[1]) ? -1 : band_at(h, best[1]);
+    int64_t b0 = llround(h->top / h->book.tick) - h->book.base;
+    for (int j = i < 0 ? 0 : i; j < i + n && j < h->nb; j++) {
+        if (j < bid && j <= ask) { side[ZQ_ASK] += c[j]; continue; }
+        if (j > ask && j >= bid) { side[ZQ_BID] += c[j]; continue; }
+        /* Both in one band. Its column only has the sum: the book knows, unless it's an older one. */
+        float bids = 0;
+        if (h->stale) bids = c[j] / 2;
+        for (int64_t l = b0 - (j + 1) * h->band; !h->stale && l < b0 - j * h->band; l++)
+            if (l >= 0 && l < h->book.n) bids += h->book.size[ZQ_BID][l];
+        bids = bids < c[j] ? bids : c[j];
+        side[ZQ_BID] += bids;
+        side[ZQ_ASK] += c[j] - bids;
+    }
+}
+
 const struct dot *heat_dot_at(const struct heat *h, int64_t k, int row) {
     for (size_t i = h->ndots; i--;) {           /* the last one is drawn on top */
         const struct dot *d = &h->dots[i];

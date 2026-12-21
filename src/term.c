@@ -176,7 +176,8 @@ void term_present_cells(struct term *t) {
     term_printf(t, "\033[0m");
 }
 
-/* Big ones go through shared memory: the terminal reads it and deletes it. */
+/* All but tiny ones go through shared memory: the terminal reads it and deletes it. Writing pixels
+ * as text is what takes long, from a few KB on. */
 static int send_shm(struct term *t, const char *head, const uint8_t *px, size_t stride, size_t row, int h) {
     size_t n = row * h;
     char name[64], b64[128];
@@ -199,7 +200,7 @@ static int send_shm(struct term *t, const char *head, const uint8_t *px, size_t 
 
 static void send(struct term *t, const char *head, const uint8_t *px, size_t stride, size_t row, int h) {
     size_t n = row * h;
-    if (t->gfx == GFX_SHM && n >= 1 << 16) {
+    if (t->gfx == GFX_SHM && n >= 1 << 12) {
         if (!send_shm(t, head, px, stride, row, h)) return;
         t->gfx = GFX_DIRECT;            /* shm stopped working: send the pixels instead */
     }

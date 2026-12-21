@@ -10,7 +10,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 PATH = sys.argv[1] if len(sys.argv) > 1 else "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf"
 DIGITS = "0123456789.-:"
-CHARS = DIGITS + ",+abdeghiklostu"
+CHARS = DIGITS + ",+abdeghiklmostu"
 SIZES = (12, 24)               # px: normal screens, HiDPI
 
 print("/* Digits and some letters, from JetBrains Mono (Copyright 2020 The JetBrains Mono Project Authors,")

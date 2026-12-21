@@ -37,7 +37,8 @@ static int64_t now(clockid_t c) {
 
 static const uint8_t AXIS_BG[3] = { 13, 15, 20 }, AXIS_FG[3] = { 125, 133, 145 }, MID_BG[3] = { 205, 212, 218 },
                      MID_FG[3] = { 13, 15, 20 }, CUR_BG[3] = { 62, 70, 86 }, CUR_FG[3] = { 225, 230, 235 },
-                     CROSS[3] = { 84, 93, 110 }, TIP_BG[3] = { 24, 28, 37 }, TIP_FG[3] = { 160, 168, 180 };
+                     CROSS[3] = { 84, 93, 110 }, TIP_BG[3] = { 24, 28, 37 }, TIP_FG[3] = { 160, 168, 180 },
+                     DOM[2][3] = { { 24, 92, 62 }, { 122, 42, 48 } }, DOM_FEW[3] = { 84, 91, 103 };
 
 static void text(uint8_t *px, int cw, int ch, int x, int y, const char *s, const uint8_t *c, const struct font *f) {
     for (; *s; s++, x += f->w) {
@@ -71,7 +72,7 @@ static double nice_step(double dp, double gap, double tick) {
 
 static int decimals(double step, int max) {
     int d = 0;
-    while (d < max && fabs(step * pow(10, d) - round(step * pow(10, d))) > 1e-6) d++;
+    while (d < max && fabs(step * pow(10, d) - round(step * pow(10, d))) > 1e-6 * step * pow(10, d)) d++;
     return d;
 }
 
@@ -84,7 +85,7 @@ static void axis_labels(uint8_t *px, int cw, int ch, int x0, double top, double 
     double step = nice_step(dp, f->h * 4.0, tick);
     int d = decimals(step, precision);
     char s[32];
-    for (double p = floor(top / step) * step; (top - p) / dp < ch; p -= step) {
+    for (double p = floor(top / step) * step; (top - p) / dp < ch && p > step / 2; p -= step) {
         int y = (int)((top - p) / dp);
         if (y < 0) continue;
         rect(px, cw, ch, x0, y, tick_len(f), 1, AXIS_FG);
@@ -212,6 +213,7 @@ static struct {
     int64_t dt;                 /* -d */
     int precision;
     char name[64], note[128], bar[1024], stats[512];
+    int dom, dom_cols;          /* the ladder: wanted, and how wide it is */
     int contrast;               /* steps from the usual */
     int64_t sec;                /* the clock */
     int help, help_on;          /* the window with the keys: wanted, and on screen */
@@ -450,6 +452,7 @@ static void trim(void) {
 #define SW 64
 #define TILES 60                                /* at most: 128 columns each, more on a huge screen */
 enum { IMG_AXIS = 2, IMG_MID, IMG_GLIDE, IMG_GLIDE_AXIS, IMG_ACROSS, IMG_DOWN, IMG_TIP, IMG_CUR, IMG_CUR_TIME, IMG_CLOCK,
+       IMG_DOM,
        IMG_TILE = 40, IMG_STRIP = 100, IMG_TIME = 1000 };
 /* This far down, images are under text that has a background: the window with the keys is text. */
 enum { Z_CHART = INT32_MIN / 2 - 10, Z_GLIDE, Z_MARKS, Z_CROSS, Z_MID, Z_CUR, Z_TIP,
@@ -461,7 +464,12 @@ static struct {
     int band_lo, band_hi;       /* rows kitty has right, for every column */
     int64_t s0;                 /* slot of the oldest column, at the left edge */
     int view, axis_view, mid_y, img_cols, ax_w;
+    int side_w, ax_col;         /* the ladder and the axis together, px. The axis starts at this cell */
     double axis_top, axis_dp;
+    int dom_w, dom_on, dom_view;        /* the ladder: how wide (0: off), does kitty have it, and from which row */
+    double dom_top, dom_dp;
+    uint8_t *dom;
+    struct dom_row *dom_has;
     char mid[32], cur[32];
     uint8_t *axis, *box;
     int next;                   /* strips from here on are out of date: they get sent while a glide covers them */
@@ -502,13 +510,13 @@ static void tiles_forget(void) {
 
 static void gfx_forget_all(void) {
     for (int j = 0; j < g.strips; j++) term_forget(&z.t, IMG_STRIP + j);
-    for (unsigned id = IMG_AXIS; id <= IMG_CLOCK; id++) term_forget(&z.t, id);
+    for (unsigned id = IMG_AXIS; id <= IMG_DOM; id++) term_forget(&z.t, id);
     for (int i = 0; i < TIMES; i++)
         if (g.time[i].s[0]) term_forget(&z.t, IMG_TIME + i), g.time[i].s[0] = 0;
     tiles_forget();
     g.strips = 0;
     g.split = -1;
-    g.gliding = g.lines = glide.on = 0;
+    g.gliding = g.lines = g.dom_on = glide.on = 0;
     g.mx = g.my = g.cur_x = g.cur_y = -1;
     g.cur[0] = g.cur_time[0] = g.clock[0] = 0;
     g.tip.n = 0;
@@ -611,7 +619,7 @@ static void strips_draw(int what, const struct span *changed) {
         g.axis_view = -1;
     }
     if (h->view != g.axis_view) {
-        term_place(t, IMG_AXIS, 1, g.img_cols + 1, 1, 0, 0, 0, h->view, g.ax_w, h->h, Z_CHART);
+        term_place(t, IMG_AXIS, 1, g.ax_col, 1, 0, 0, 0, h->view, g.ax_w, h->h, Z_CHART);
         g.axis_view = h->view;
     }
 }
@@ -661,6 +669,159 @@ static void glide_move(void) {
                              a.right + (b.right - a.right) * p, a.dt + (b.dt - a.dt) * p };
 }
 
+/* ---- the ladder (DOM): what's in the book at the right edge, next to the heatmap it's from. A row
+ * is a few bands, so it's tall enough for a number and starts at a round price. */
+
+struct dom_row { float side[2], full; int bar[2]; char s[16]; };        /* bids and asks, and how long the bars are */
+
+static struct {
+    float (*side)[2];           /* what's in the rows on screen */
+    int bands, first, n;        /* per row, in the first row (the top cuts it off), and how many rows */
+    int64_t ticks;              /* a row covers */
+    float full;                 /* this much is a full bar */
+    double unit;                /* 1, a thousand, a million...: the same for all, so they compare */
+    int d;                      /* and as many decimals */
+    char letter[2];
+} dom;
+
+static int dom_top(int r) { return r ? (dom.first + (r - 1) * dom.bands) * z.h.px : 0; }
+static int dom_first(int row) {                 /* which one is at this row of what's kept */
+    int b = row / z.h.px - dom.first;
+    return b < 0 ? 0 : b / dom.bands + 1;
+}
+static void dom_sizes(int r, float side[2]) {
+    heat_sizes(&z.h, r ? dom.first + (r - 1) * dom.bands : 0, r ? dom.bands : dom.first, side);
+}
+
+/* Rows at least `tall`, and what a full bar is: the third biggest on screen, so one wall doesn't
+ * make the rest too small to see. It only changes when it's clearly off. */
+static void dom_scale(int tall) {
+    const struct heat *h = &z.h;
+    int64_t ticks = 0;
+    for (int64_t p = 1; !ticks; p *= 10)
+        for (int i = 0; i < 3 && !ticks; i++) {
+            int64_t s = p * (i ? i == 1 ? 2 : 5 : 1);
+            if (s % h->band == 0 && s / h->band * h->px >= tall) ticks = s;
+        }
+    if (ticks != dom.ticks) dom.full = 0;
+    dom.ticks = ticks;
+    dom.bands = (int)(ticks / h->band);
+    dom.first = (int)(llround(h->top / h->book.tick) % ticks / h->band);
+    dom.n = 1 + (h->nb - dom.first + dom.bands - 1) / dom.bands;
+    float most[3] = { 0 };
+    for (int r = dom_first(h->view); r < dom.n && dom_top(r) < h->view + h->h; r++) {
+        dom_sizes(r, dom.side[r]);
+        float v = dom.side[r][0] + dom.side[r][1];
+        for (int i = 0; i < 3; i++)
+            if (v > most[i]) { float was = most[i]; most[i] = v; v = was; }
+    }
+    float v = most[2] > 0 ? most[2] : most[0];
+    if (v <= 0 || (v < dom.full * 1.3f && v > dom.full * .6f)) return;
+    dom.full = v;
+    static const char letters[] = " kmb";
+    int l = 0;
+    for (dom.unit = 1; l < 3 && v / dom.unit >= 1e4; l++) dom.unit *= 1000;
+    dom.letter[0] = l ? letters[l] : 0;
+    dom.d = 3 - (int)floor(log10(v / dom.unit));
+    dom.d = dom.d < 0 ? 0 : dom.d > 5 ? 5 : dom.d;
+}
+
+static struct dom_row dom_row(const float side[2], int w) {
+    struct dom_row o = { .side = { side[0], side[1] }, .full = dom.full };
+    for (int s = 0; s < 2; s++) {
+        float len = side[s] / dom.full * (float)w;
+        o.bar[s] = side[s] <= 0 ? 0 : len >= (float)w ? w : len < 1 ? 1 : (int)len;
+    }
+    if (side[0] + side[1] > 0)
+        snprintf(o.s, sizeof o.s, "%.*f%s", dom.d, (double)(side[0] + side[1]) / dom.unit, dom.letter);
+    return o;
+}
+
+/* One row, from y0 to y1. Where bids and asks meet it's half and half. */
+static void dom_paint(uint8_t *px, int cw, int ch, int y0, int y1, const struct dom_row *o) {
+    const struct font *f = z.font;
+    int w = g.dom_w, tall = y1 - y0 - 1, both = o->bar[0] && o->bar[1], half = both ? tall / 2 : 0;
+    rect(px, cw, ch, 0, y0, w, y1 - y0, AXIS_BG);
+    rect(px, cw, ch, 0, y0, o->bar[ZQ_ASK], both ? half : tall, DOM[ZQ_ASK]);
+    rect(px, cw, ch, 0, y0 + half, o->bar[ZQ_BID], tall - half, DOM[ZQ_BID]);
+    if (tall >= f->h + 2)
+        text(px, cw, ch, w - ((int)strlen(o->s) + 1) * f->w, y0 + (tall - f->h) / 2, o->s,
+             o->bar[0] == w || o->bar[1] == w ? CUR_FG : o->bar[0] > 1 || o->bar[1] > 1 ? TIP_FG : DOM_FEW, f);
+}
+
+/* Zooming: every row where its price is right now. */
+static void dom_glide(const struct cam *c) {
+    const struct heat *h = &z.h;
+    dom_scale(z.font->h + 5);
+    for (int r = 0; r < dom.n; r++) {
+        int y0 = (int)floor((h->top - dom_top(r) * h->dp - c->top) / -c->dp + .5);
+        int y1 = (int)floor((h->top - dom_top(r + 1) * h->dp - c->top) / -c->dp + .5);
+        if (y1 <= 0 || y0 >= h->h) continue;
+        float side[2];
+        dom_sizes(r, side);                     /* on the way there may be rows that won't be on screen */
+        struct dom_row o = dom_row(side, g.dom_w);
+        dom_paint(glide.axis, g.side_w, h->h, y0, y1, &o);
+    }
+}
+
+static void dom_send(int y0, int y1) {
+    size_t stride = (size_t)g.dom_w * 3;
+    if (y1 > z.h.hb) y1 = z.h.hb;
+    if (y0 < y1) term_image(&z.t, IMG_DOM, g.dom + y0 * stride, stride, g.dom_w, y1 - y0, 1, 0, y0);
+}
+
+/* Like the axis there's a picture of all the rows kept, so scrolling only moves it. A row is only
+ * drawn when it's on screen and says something new. */
+static void dom_draw(void) {
+    struct heat *h = &z.h;
+    struct term *t = &z.t;
+    if (!g.dom_w || glide.on) return;
+    dom_scale(z.font->h + 5);
+    if (!g.dom_on) {
+        rect(g.dom, g.dom_w, h->hb, 0, 0, g.dom_w, h->hb, AXIS_BG);
+        term_image(t, IMG_DOM, g.dom, (size_t)g.dom_w * 3, g.dom_w, h->hb, 0, 0, 0);
+        g.dom_on = 1;
+        g.dom_view = -1;
+        g.dom_top = NAN;
+    }
+    if (h->top != g.dom_top || h->dp != g.dom_dp) {     /* they're all somewhere else */
+        for (int r = 0; r < h->hb; r++) g.dom_has[r].full = g.dom_has[r].bar[0] = -1;
+        g.dom_top = h->top;
+        g.dom_dp = h->dp;
+    }
+    int from = 0, to = 0;                       /* rows next to each other go together */
+    for (int r = dom_first(h->view); r < dom.n && dom_top(r) < h->view + h->h; r++) {
+        struct dom_row *has = &g.dom_has[r], was = *has;
+        if (has->full == dom.full && !memcmp(has->side, dom.side[r], sizeof has->side)) continue;
+        *has = dom_row(dom.side[r], g.dom_w);
+        if (!memcmp(has->bar, was.bar, sizeof was.bar) && !strcmp(has->s, was.s)) continue;     /* too little to see */
+        int y0 = dom_top(r), y1 = dom_top(r + 1);
+        dom_paint(g.dom, g.dom_w, h->hb, y0, y1, has);
+        if (y0 > to + dom.bands * h->px) dom_send(from, to), from = y0;
+        to = y1;
+    }
+    dom_send(from, to);
+    if (h->view == g.dom_view) return;
+    term_place(t, IMG_DOM, 1, g.img_cols + 1, 1, 0, 0, 0, h->view, g.dom_w, h->h, Z_CHART);
+    g.dom_view = h->view;
+}
+
+/* The same as text, a row of it every line. */
+static void dom_cells(int col, int rows) {
+    dom_scale(2);
+    for (int y = 0, was = -1; y < rows; y++) {
+        int r = dom_first(z.h.view + 2 * y + 1);
+        if (r >= dom.n) break;
+        struct dom_row o = dom_row(dom.side[r], z.dom_cols);
+        int s = o.bar[ZQ_ASK] > o.bar[ZQ_BID] ? ZQ_ASK : ZQ_BID;
+        char line[32];
+        snprintf(line, sizeof line, "%*s ", z.dom_cols - 1, r == was ? "" : o.s);
+        term_printf(&z.t, "\033[%d;%dH\033[38;2;160;168;180;48;2;%d;%d;%dm%.*s\033[48;2;%d;%d;%dm%s\033[0m", y + 1, col,
+                    DOM[s][0], DOM[s][1], DOM[s][2], o.bar[s], line, AXIS_BG[0], AXIS_BG[1], AXIS_BG[2], line + o.bar[s]);
+        was = r;
+    }
+}
+
 static int tile_w(int w) { return w > 128 * TILES ? (w + TILES - 1) / TILES : 128; }
 
 /* The part of the picture the camera sees, over the whole chart, what goes on it, and an axis
@@ -695,10 +856,11 @@ static void glide_draw(void) {
         g.tile[j] = 1;
         memset(glide.tile + lo * row, 0, (hi - lo + 1) * row);
     }
-    rect(glide.axis, g.ax_w, h->h, 0, 0, g.ax_w, h->h, AXIS_BG);
-    axis_labels(glide.axis, g.ax_w, h->h, 0, c.top, c.dp, h->book.tick, z.precision, z.font);
-    term_image(t, IMG_GLIDE_AXIS, glide.axis, (size_t)g.ax_w * 3, g.ax_w, h->h, 0, 0, 0);
-    term_place(t, IMG_GLIDE_AXIS, 1, g.img_cols + 1, 1, 0, 0, 0, 0, g.ax_w, h->h, Z_GLIDE);
+    rect(glide.axis, g.side_w, h->h, 0, 0, g.side_w, h->h, AXIS_BG);
+    axis_labels(glide.axis, g.side_w, h->h, g.dom_w, c.top, c.dp, h->book.tick, z.precision, z.font);
+    if (g.dom_w) dom_glide(&c);
+    term_image(t, IMG_GLIDE_AXIS, glide.axis, (size_t)g.side_w * 3, g.side_w, h->h, 0, 0, 0);
+    term_place(t, IMG_GLIDE_AXIS, 1, g.img_cols + 1, 1, 0, 0, 0, 0, g.side_w, h->h, Z_GLIDE);
     g.gliding = 1;
 }
 
@@ -731,7 +893,7 @@ static void gfx_draw(int what, const struct span *changed) {
     }
     if (y != g.mid_y) {
         if (*s && y >= 0 && y + bh <= h->h)
-            term_place(t, IMG_MID, 1, g.img_cols + 1, y / t->cell_h + 1, 0, y % t->cell_h, 0, 0, g.ax_w, bh, Z_MID);
+            term_place(t, IMG_MID, 1, g.ax_col, y / t->cell_h + 1, 0, y % t->cell_h, 0, 0, g.ax_w, bh, Z_MID);
         else
             term_unplace(t, IMG_MID, 1);
         g.mid_y = y;
@@ -798,7 +960,7 @@ static void clock_draw(void) {
     rect(px, w, h, 0, 0, w, h, AXIS_BG);
     text(px, w, h, tick_len(f) + 4, tick + (h - tick - f->h) / 2, s, CUR_FG, f);
     term_image(t, IMG_CLOCK, px, (size_t)w * 3, w, h, 0, 0, 0);
-    term_place(t, IMG_CLOCK, 1, g.img_cols + 1, t->rows - 1, 0, 0, 0, 0, w, h, Z_TIME);
+    term_place(t, IMG_CLOCK, 1, g.ax_col, t->rows - 1, 0, 0, 0, 0, w, h, Z_TIME);
     free(px);
     strcpy(g.clock, s);
 }
@@ -812,7 +974,8 @@ static void cells_draw(void) {
     term_present_cells(t);
     if (!z.h.top) return;
     double mid = heat_mid(&z.h), top = z.h.top - z.h.view * z.h.dp, step = nice_step(z.h.dp, 6, z.h.book.tick);
-    int img = t->cols - z.axis_cols, d = decimals(step, z.precision), mid_row = isnan(mid) ? -1 : (int)((top - mid) / z.h.dp / 2);
+    if (z.dom_cols) dom_cells(z.h.w + 1, z.h.h / 2);
+    int img = z.h.w + z.dom_cols, d = decimals(step, z.precision), mid_row = isnan(mid) ? -1 : (int)((top - mid) / z.h.dp / 2);
     int rows = z.h.h / 2, w = z.h.w;
     int64_t every = time_step((double)z.h.dt, 1), left = (z.h.k - w + 1) * z.h.dt;
     term_printf(t, "\033[%d;1H\033[0;38;2;125;133;145m\033[K", rows + 1);
@@ -826,7 +989,7 @@ static void cells_draw(void) {
     clock_text(clock, sizeof clock);
     term_printf(t, "\033[%d;%dH\033[38;2;225;230;235m%s", rows + 1, img + 2, clock);
     for (int r = 0; r < rows; r++) term_printf(t, "\033[%d;%dH\033[0m\033[K", r + 1, img + 1);
-    for (double p = floor(top / step) * step; (top - p) / z.h.dp < z.h.h; p -= step)
+    for (double p = floor(top / step) * step; (top - p) / z.h.dp < z.h.h && p > step / 2; p -= step)
         term_printf(t, "\033[%d;%dH\033[38;2;125;133;145m %.*f", (int)((top - p) / z.h.dp / 2) + 1, img + 1, d, p);
     if (!isnan(mid) && mid_row >= 0 && mid_row < rows)
         term_printf(t, "\033[%d;%dH\033[1;38;2;13;15;20;48;2;205;212;218m %.*f \033[0m", mid_row + 1, img + 1,
@@ -915,6 +1078,7 @@ static void help_draw(void) {
         { "scroll on an axis", "zoom only that" },
         { "f", "back to now, fit the price" },
         { "c, shift+c", "more, less contrast" },
+        { "d", "ladder (DOM)" },
         { "space", "pause" },
         { ", .", "slower, faster" },
         { "k", "close this" },
@@ -936,7 +1100,7 @@ static void help_draw(void) {
             for (int c = i ? 0 : 11; c < w - 2; c++) term_printf(t, "\u2500");
             term_printf(t, "%s\033[0m", i ? "\u256f" : "\u256e");
         } else {
-            const char *const *k = i > 1 && i < n + 2 ? keys[i - 2 < 6 ? i - 2 : i - 2 + skip] : (const char *const[2]){ "", "" };
+            const char *const *k = i > 1 && i < n + 2 ? keys[i - 2 < 7 ? i - 2 : i - 2 + skip] : (const char *const[2]){ "", "" };
             term_printf(t, "%s\u2502  \033[38;2;225;230;235m%-18s   \033[38;2;160;168;180m%-26s  %s\u2502\033[0m", edge, k[0],
                         k[1], edge);
         }
@@ -979,6 +1143,7 @@ static void cross_draw(void) {
     struct term *t = &z.t;
     int w = z.h.w, h = z.h.h, x = z.over == CHART || z.over == TIME ? z.mx : -1, y = z.over == CHART || z.over == AXIS ? z.my : -1;
     cross_time(x);
+    w += g.dom_w;                               /* over the ladder too */
     if (z.over && !g.lines) {
         int most = w > h ? w : h;
         uint8_t *px = malloc((size_t)most * 3);
@@ -1013,7 +1178,7 @@ static void cross_draw(void) {
         g.cur_y = -1;
     }
     if (top == g.cur_y) return;
-    term_place(t, IMG_CUR, 1, g.img_cols + 1, top / t->cell_h + 1, 0, top % t->cell_h, 0, 0, g.ax_w, bh, Z_CUR);
+    term_place(t, IMG_CUR, 1, g.ax_col, top / t->cell_h + 1, 0, top % t->cell_h, 0, 0, g.ax_w, bh, Z_CUR);
     g.cur_y = top;
 }
 
@@ -1022,24 +1187,33 @@ static void layout(void) {
     term_size(t);
     z.font = &FONTS[t->cell_h >= 34];
     char probe[64];
-    double mid = heat_mid(&z.h);
+    double mid = heat_mid(&z.h), at = z.h.top && !isnan(mid) ? z.h.top - (z.vt + z.h.h / 2.0) * z.h.dp : mid;
     int digits = snprintf(probe, sizeof probe, "%.*f", z.precision, isnan(mid) ? 100000.0 : mid);
     if (digits < 8) digits = 8;                 /* the clock's under it */
     z.axis_cols = t->gfx ? (axis_width(z.font, digits) + t->cell_w - 1) / t->cell_w : digits + 2;
     int cols = t->cols - z.axis_cols, rows = t->rows - 2;       /* the time axis and the status bar */
+    z.dom_cols = !z.dom ? 0 : t->gfx ? (16 * z.font->w + t->cell_w - 1) / t->cell_w : 10;
+    if (cols - z.dom_cols < 20) z.dom_cols = 0;
+    cols -= z.dom_cols;
     if (cols < 4) cols = 4;
     if (rows < 2) rows = 2;
     z.h.min_px = !t->gfx ? 2 : t->cell_h >= 34 ? 10 : 5;
     heat_resize(&z.h, t->gfx ? cols * t->cell_w : cols, t->gfx ? rows * t->cell_h : rows * 2);
+    dom.side = realloc(dom.side, (size_t)z.h.hb * sizeof *dom.side);
     z.h.dot = t->gfx ? t->cell_h / 5.f : .7f;
     if (t->gfx) {
         gfx_forget_all();
         g.img_cols = cols;
         g.ax_w = z.axis_cols * t->cell_w;
+        g.ax_col = cols + z.dom_cols + 1;
+        g.dom_w = z.dom_cols * t->cell_w;
+        g.side_w = g.dom_w + g.ax_w;
+        g.dom = realloc(g.dom, (size_t)g.dom_w * z.h.hb * 3 + 1);
+        g.dom_has = realloc(g.dom_has, (size_t)z.h.hb * sizeof *g.dom_has);
         g.axis = realloc(g.axis, (size_t)g.ax_w * z.h.hb * 3);
         g.box = realloc(g.box, (size_t)g.ax_w * box_height(z.font) * 3);
         glide.px = realloc(glide.px, (size_t)z.h.w * z.h.h * 3);
-        glide.axis = realloc(glide.axis, (size_t)g.ax_w * z.h.h * 3);
+        glide.axis = realloc(glide.axis, (size_t)g.side_w * z.h.h * 3);
         free(glide.tile);
         glide.tile = calloc((size_t)tile_w(z.h.w) * z.h.h, 4);
         g.axis_top = NAN;
@@ -1050,8 +1224,9 @@ static void layout(void) {
     if (t->gfx) term_printf(t, "\033[%d;1H\033[48;2;%d;%d;%dm\033[K\033[0m", t->rows - 1, AXIS_BG[0], AXIS_BG[1], AXIS_BG[2]);
     z.bar[0] = 0;
     z.help_on = 0;
-    center(!isnan(mid) ? mid : 0);
+    center(isnan(mid) ? 0 : at);
     if (isnan(mid)) z.h.top = 0;
+    else z.vt = z.h.view = (int)lround((z.h.top - at) / z.h.dp - z.h.h / 2.0);  /* the middle stays the middle */
 }
 
 #define SEP "\033[38;2;60;66;78m \u2502 \033[38;2;140;148;160m"
@@ -1123,7 +1298,7 @@ static void draw(void) {
     /* Early in a glide the chart under it can wait: another zoom might be right behind. */
     int what = glide.on && t0 - glide.t0 < GLIDE / 3 ? -1 : heat_compose(&z.h, changed);
     term_printf(t, "\033[?2026h");          /* the terminal shows it all at once */
-    if (t->gfx) gfx_draw(what, changed), time_draw(), clock_draw(), cross_draw();
+    if (t->gfx) gfx_draw(what, changed), dom_draw(), time_draw(), clock_draw(), cross_draw();
     else cells_draw();
     tip_draw();
     help_draw();
@@ -1203,6 +1378,9 @@ static void press(int key, int ev) {
         int to = z.contrast + (key == 'c' ? 1 : -1);
         if (to < -4 || to > 8) return;          /* all bright, or hardly anything left */
         heat_contrast(&z.h, z.contrast = to);
+    } else if (key == 'd') {
+        z.dom = !z.dom;
+        resized = 1;
     } else if (key == 'k' || (key == 27 && z.help)) z.help = !z.help;
     else if (key == ' ' && z.replay) z.paused = !z.paused;
     else if (key == '.' && z.replay) z.speed *= 2;
@@ -1242,7 +1420,7 @@ static void mouse(int b, int x, int y, int down) {
     if (!z.h.w || !z.h.top) return;
     z.dirty = 1;
     if (b & 256) { z.over = AWAY; return; }     /* kitty: it left the window */
-    int was_x = z.mx, was_y = z.my, axis = t->gfx ? z.axis_cols * t->cell_w : z.axis_cols;
+    int was_x = z.mx, was_y = z.my, axis = t->gfx ? g.side_w : z.dom_cols + z.axis_cols;
     x--, y--;
     if (t->mouse_px && !t->gfx) x /= t->cell_w, y /= t->cell_h;
     if (!t->mouse_px && t->gfx) x = x * t->cell_w + t->cell_w / 2, y = y * t->cell_h + t->cell_h / 2;
@@ -1437,6 +1615,7 @@ static void usage(FILE *f) {
                "  -r x    replay speed (default 1)\n"
                "keys:  q quit, arrows pan (hold to keep going), + - time zoom, [ ] price zoom,\n"
                "       f back to now and fit the price, c shift+c more/less contrast,\n"
+               "       d the ladder (DOM) on/off,\n"
                "       space pause, , . slower/faster (replay), k all of these on screen\n"
                "mouse: drag to pan, scroll to zoom time, ctrl+scroll or scroll on its axis for price\n");
 }
