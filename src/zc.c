@@ -102,6 +102,40 @@ static void mid_label(uint8_t *px, int cw, int ch, int x0, int y, const char *s,
     text(px, cw, ch, x0 + tick_len(f) + 4, y - f->h / 2, s, MID_FG, f);
 }
 
+/* The time axis: how far apart labels are, so there's always some room between them. dt is ns per
+ * pixel, fw how wide a letter is. */
+static int time_digits(int64_t step) { return step % (100 * MS) == 0 ? 1 : step % (10 * MS) == 0 ? 2 : 3; }
+static int64_t time_step(double dt, int fw) {
+    static const int64_t ms[] = { 1, 2, 5, 10, 20, 50, 100, 200, 500 }, s[] = { 1, 2, 5, 10, 15, 30, 60, 120, 300, 600,
+                                  900, 1800, 3600, 7200, 10800, 21600, 43200 };
+    for (size_t i = 0; i < sizeof ms / sizeof *ms; i++)
+        if ((double)(ms[i] * MS) / dt >= (14 + time_digits(ms[i] * MS)) * fw) return ms[i] * MS;
+    for (size_t i = 0; i < sizeof s / sizeof *s; i++)
+        if ((double)(s[i] * 1000 * MS) / dt >= (s[i] < 60 ? 13 : 10) * fw) return s[i] * 1000 * MS;
+    return 86400 * 1000 * MS;
+}
+
+/* The local time, as exact as steps of `step` need. A day starts with its date. */
+static void time_text(char *s, size_t cap, int64_t ts, int64_t step, int date) {
+    time_t sec = ts / 1000000000;
+    struct tm tm;
+    localtime_r(&sec, &tm);
+    int midnight = date && !tm.tm_hour && !tm.tm_min && !tm.tm_sec && ts % (1000 * MS) == 0;
+    size_t n = strftime(s, cap, midnight ? "%Y-%m-%d" : step >= 60000 * MS ? "%H:%M" : "%H:%M:%S", &tm);
+    if (midnight || step >= 1000 * MS) return;
+    int d = time_digits(step), frac = (int)(ts / MS % 1000);
+    snprintf(s + n, cap - n, ".%0*d", d, d == 1 ? frac / 100 : d == 2 ? frac / 10 : frac);
+}
+
+/* The first label at or after ts: they're at round local times. */
+static int64_t time_first(int64_t ts, int64_t step) {
+    time_t sec = ts / 1000000000;
+    struct tm tm;
+    localtime_r(&sec, &tm);
+    int64_t off = (int64_t)tm.tm_gmtoff * 1000000000;
+    return (ts + off + step - 1) / step * step - off;
+}
+
 /* The heatmap's rows on screen, from its ring of columns: two copies a row. */
 static void paint(uint8_t *px, int cw, const struct heat *h, const uint8_t *from) {
     int w = h->w;
@@ -181,6 +215,9 @@ static struct {
     int help, help_on;          /* the window with the keys: wanted, and on screen */
     int64_t ref_at, drawn_at, stats_at, began;  /* began: this frame, all the work for it included */
     struct win frame_w, screen_w, exch_w;
+    int64_t drawn[WIN];         /* when the last frames were: how many a second */
+    unsigned frames;
+    int fps;
 
     /* live */
     const char *host, *port, *symbol;
@@ -413,9 +450,12 @@ static void trim(void) {
 
 #define SW 64
 #define TILES 60                                /* at most: 128 columns each, more on a huge screen */
-enum { IMG_AXIS = 2, IMG_MID, IMG_GLIDE, IMG_GLIDE_AXIS, IMG_ACROSS, IMG_DOWN, IMG_TIP, IMG_CUR, IMG_TILE = 40, IMG_STRIP = 100 };
+enum { IMG_AXIS = 2, IMG_MID, IMG_GLIDE, IMG_GLIDE_AXIS, IMG_ACROSS, IMG_DOWN, IMG_TIP, IMG_CUR, IMG_CUR_TIME,
+       IMG_TILE = 40, IMG_STRIP = 100, IMG_TIME = 1000 };
 /* This far down, images are under text that has a background: the window with the keys is text. */
-enum { Z_CHART = INT32_MIN / 2 - 10, Z_GLIDE, Z_MARKS, Z_CROSS, Z_MID, Z_CUR, Z_TIP };
+enum { Z_CHART = INT32_MIN / 2 - 10, Z_GLIDE, Z_MARKS, Z_CROSS, Z_MID, Z_CUR, Z_TIP,
+       Z_TIME = -2, Z_CUR_TIME };       /* the time axis has a background: these are over it */
+#define TIMES 64                                /* labels on the time axis, at most */
 
 static struct {
     int strips, split;          /* how many; the one the ring's seam cuts in two */
@@ -429,6 +469,9 @@ static struct {
     char tile[TILES];           /* which ones kitty has */
     int gliding, lines, mx, my, cur_y;  /* what kitty has: the glide, the cross and where it is */
     struct { int n, x, y; char s[4][48]; } tip;     /* the box by the mouse: n lines */
+    struct { char s[16]; int64_t ts; int x; } time[TIMES];      /* labels on the time axis. No text: none */
+    char cur_time[16];
+    int cur_x;
 } g;
 
 static struct cam cam_heat(void) {
@@ -460,13 +503,15 @@ static void tiles_forget(void) {
 
 static void gfx_forget_all(void) {
     for (int j = 0; j < g.strips; j++) term_forget(&z.t, IMG_STRIP + j);
-    for (unsigned id = IMG_AXIS; id <= IMG_CUR; id++) term_forget(&z.t, id);
+    for (unsigned id = IMG_AXIS; id <= IMG_CUR_TIME; id++) term_forget(&z.t, id);
+    for (int i = 0; i < TIMES; i++)
+        if (g.time[i].s[0]) term_forget(&z.t, IMG_TIME + i), g.time[i].s[0] = 0;
     tiles_forget();
     g.strips = 0;
     g.split = -1;
     g.gliding = g.lines = glide.on = 0;
-    g.mx = g.my = g.cur_y = -1;
-    g.cur[0] = 0;
+    g.mx = g.my = g.cur_x = g.cur_y = -1;
+    g.cur[0] = g.cur_time[0] = 0;
     g.tip.n = 0;
 }
 
@@ -632,7 +677,7 @@ static void glide_draw(void) {
     int x0 = l > 0 ? (int)lround(l) : 0, x1 = r < h->w ? (int)lround(r) : h->w;
     int y0 = u > 0 ? (int)lround(u) : 0, y1 = d < h->h ? (int)lround(d) : h->h;
     if (x1 > x0 && y1 > y0)
-        term_stretch(t, IMG_GLIDE, 1, 1, 1, g.img_cols, t->rows - 1, x0, y0, x1 - x0, y1 - y0, Z_GLIDE);
+        term_stretch(t, IMG_GLIDE, 1, 1, 1, g.img_cols, h->h / t->cell_h, x0, y0, x1 - x0, y1 - y0, Z_GLIDE);
     marks_take(&glide.is, h);
     int tw = tile_w(h->w);
     for (int j = 0; j * tw < h->w; j++) {       /* each only as tall as what's in it */
@@ -694,7 +739,53 @@ static void gfx_draw(int what, const struct span *changed) {
     }
 }
 
-/* no graphics: ▀ half blocks, the axis as text */
+/* The time axis, in its own row under the chart. Every label is a small image, so it's on its column
+ * to the pixel and following now only moves them: just new ones get sent. */
+static void time_draw(void) {
+    struct term *t = &z.t;
+    const struct font *f = z.font;
+    struct cam c = cam();
+    int w = z.h.w, h = t->cell_h, tick = h / 6, used[TIMES] = { 0 }, n = 0;
+    struct { char s[16]; int64_t ts; int x, w, slot; } want[TIMES];
+    double left = c.right - w * c.dt, half = 6.0 * f->w;        /* they come in from outside the edges */
+    int64_t step = time_step(c.dt, f->w), ts = left > half * c.dt ? (int64_t)(left - half * c.dt) : 0;
+    for (ts = time_first(ts, step); z.h.top && n < TIMES && (double)ts < c.right + half * c.dt; ts += step) {
+        time_text(want[n].s, sizeof want[n].s, ts, step, 1);
+        want[n].ts = ts;
+        want[n].w = (int)strlen(want[n].s) * f->w + 2;
+        want[n].x = (int)floor(((double)ts - left) / c.dt + 1e-6) - want[n].w / 2;
+        want[n].slot = -1;
+        for (int i = 0; i < TIMES; i++)
+            if (g.time[i].ts == ts && !strcmp(g.time[i].s, want[n].s)) used[want[n].slot = i] = 1;
+        n++;
+    }
+    for (int i = 0; i < TIMES; i++)
+        if (g.time[i].s[0] && !used[i]) term_forget(t, IMG_TIME + i), g.time[i].s[0] = 0;
+    for (int j = 0, i = 0; j < n; j++) {
+        int iw = want[j].w, x = want[j].x;
+        if (want[j].slot < 0) {
+            while (g.time[i].s[0]) i++;
+            uint8_t *px = malloc((size_t)iw * h * 3);
+            if (!px) return;
+            rect(px, iw, h, 0, 0, iw, h, AXIS_BG);
+            rect(px, iw, h, iw / 2, 0, 1, tick, AXIS_FG);
+            text(px, iw, h, 1, tick + (h - tick - f->h) / 2, want[j].s, strchr(want[j].s, '-') ? CUR_FG : AXIS_FG, f);
+            term_image(t, IMG_TIME + i, px, (size_t)iw * 3, iw, h, 0, 0, 0);
+            free(px);
+            strcpy(g.time[i].s, want[j].s);
+            g.time[i].ts = want[j].ts;
+            g.time[i].x = INT_MIN;
+            want[j].slot = i;
+        }
+        if (g.time[want[j].slot].x == x) continue;
+        int from = x < 0 ? -x : 0, to = x + iw > w ? w - x : iw;        /* cut off at the edges */
+        term_place(t, IMG_TIME + want[j].slot, 1, (x + from) / t->cell_w + 1, t->rows - 1, (x + from) % t->cell_w, 0, from, 0,
+                   to - from, h, Z_TIME);
+        g.time[want[j].slot].x = x;
+    }
+}
+
+/* no graphics: ▀ half blocks, the axes as text */
 static void cells_draw(void) {
     struct term *t = &z.t;
     uint8_t *px = term_canvas(t, z.h.w, z.h.h);
@@ -704,17 +795,31 @@ static void cells_draw(void) {
     if (!z.h.top) return;
     double mid = heat_mid(&z.h), top = z.h.top - z.h.view * z.h.dp, step = nice_step(z.h.dp, 6, z.h.book.tick);
     int img = t->cols - z.axis_cols, d = decimals(step, z.precision), mid_row = isnan(mid) ? -1 : (int)((top - mid) / z.h.dp / 2);
-    for (int r = 0; r < t->rows - 1; r++) term_printf(t, "\033[%d;%dH\033[0m\033[K", r + 1, img + 1);
+    int rows = z.h.h / 2, w = z.h.w;
+    int64_t every = time_step((double)z.h.dt, 1), left = (z.h.k - w + 1) * z.h.dt;
+    term_printf(t, "\033[%d;1H\033[0;38;2;125;133;145m\033[K", rows + 1);
+    for (int64_t ts = time_first(left, every); ts <= z.h.k * z.h.dt; ts += every) {
+        char s[16];
+        time_text(s, sizeof s, ts, every, 1);
+        int n = (int)strlen(s), col = (int)((ts - left) / z.h.dt) - n / 2;
+        if (col >= 0 && col + n <= w) term_printf(t, "\033[%d;%dH%s", rows + 1, col + 1, s);
+    }
+    for (int r = 0; r < rows; r++) term_printf(t, "\033[%d;%dH\033[0m\033[K", r + 1, img + 1);
     for (double p = floor(top / step) * step; (top - p) / z.h.dp < z.h.h; p -= step)
         term_printf(t, "\033[%d;%dH\033[38;2;125;133;145m %.*f", (int)((top - p) / z.h.dp / 2) + 1, img + 1, d, p);
-    if (!isnan(mid) && mid_row >= 0 && mid_row < t->rows - 1)
+    if (!isnan(mid) && mid_row >= 0 && mid_row < rows)
         term_printf(t, "\033[%d;%dH\033[1;38;2;13;15;20;48;2;205;212;218m %.*f \033[0m", mid_row + 1, img + 1,
                     z.precision, mid);
 }
 
-/* ---- the mouse: a cross, its price on the axis, and a box that says what's there */
+/* ---- the mouse: a cross, its price and time on the axes, and a box that says what's there */
 
-enum { AWAY, CHART, AXIS };
+enum { AWAY, CHART, AXIS, TIME };
+
+/* The column the mouse is on. */
+static int64_t mouse_col(const struct cam *c) {
+    return (int64_t)((c->right - (z.h.w - 1 - z.mx + .5) * c->dt) / (double)z.h.dt);
+}
 
 static double floor_tick(double p) { return floor(p / z.h.book.tick + 1e-6) * z.h.book.tick; }
 
@@ -723,19 +828,13 @@ static int tip_lines(char s[4][48]) {
     struct heat *h = &z.h;
     struct cam c = cam();
     double price = c.top - (z.my + .5) * c.dp;
-    int64_t k = (int64_t)((c.right - (h->w - 1 - z.mx + .5) * c.dt) / (double)h->dt);
+    int64_t k = mouse_col(&c);
     int row = (int)floor((h->top - price) / h->dp), side = 0, n = 0;
     if (k <= 0 || row < 0 || row >= h->hb) return 0;
     const struct dot *d = heat_dot_at(h, k, row);
     float size = heat_level_at(h, k, row, &side);
     snprintf(s[n++], 48, "%.*f", z.precision, floor_tick(price));
-    int64_t ts = k * h->dt;
-    time_t sec = ts / 1000000000;
-    struct tm tm;
-    localtime_r(&sec, &tm);
-    size_t at = strftime(s[n], 48, "%H:%M:%S", &tm);
-    if (h->dt < 1000 * MS) snprintf(s[n] + at, 48 - at, ".%03d", (int)(ts / MS % 1000));
-    n++;
+    time_text(s[n++], 48, k * h->dt, h->dt < 1000 * MS ? MS : 1000 * MS, 0);
     if (size > 0) snprintf(s[n++], 48, "%s %.4g", side == ZQ_BID ? "bid" : "ask", (double)size);
     if (d && d->buy > 0 && d->sell > 0) snprintf(s[n++], 48, "bought %.3g, sold %.3g", (double)d->buy, (double)d->sell);
     else if (d) snprintf(s[n++], 48, "%s %.3g", d->buy > 0 ? "bought" : "sold", (double)(d->buy + d->sell));
@@ -792,7 +891,7 @@ static void help_draw(void) {
         { "drag, arrows", "pan" },
         { "scroll, + -", "zoom time" },
         { "ctrl+scroll, [ ]", "zoom price" },
-        { "scroll on the axis", "zoom price" },
+        { "scroll on an axis", "zoom only that" },
         { "f", "back to now, fit the price" },
         { "space", "pause" },
         { ", .", "slower, faster" },
@@ -802,11 +901,11 @@ static void help_draw(void) {
     struct term *t = &z.t;
     int skip = z.replay ? 0 : 2;                /* space , . are only for replays */
     int n = (int)(sizeof keys / sizeof *keys) - skip, w = 2 + 18 + 3 + 26 + 4;
-    int col = (t->cols - w) / 2 + 1, row = (t->rows - 1 - n - 4) / 2 + 1;
+    int col = (t->cols - w) / 2 + 1, row = (t->rows - 2 - n - 4) / 2 + 1;
     if (t->gfx && z.help == z.help_on) return;  /* it stays, and nothing's drawn over it */
     if (col < 1) col = 1;
     if (row < 1) row = 1;
-    for (int i = 0; i < n + 4 && row + i < t->rows && (z.help || z.help_on); i++) {
+    for (int i = 0; i < n + 4 && row + i < t->rows - 1 && (z.help || z.help_on); i++) {
         const char *edge = "\033[48;2;24;28;37;38;2;62;70;86m";
         term_printf(t, "\033[%d;%dH", row + i, col);
         if (!z.help) term_printf(t, "\033[0m%*s", w, "");       /* the chart's under it */
@@ -823,9 +922,41 @@ static void help_draw(void) {
     z.help_on = z.help;
 }
 
+/* The time at the mouse, in a box on the time axis. */
+static void cross_time(int x) {
+    struct term *t = &z.t;
+    const struct font *f = z.font;
+    struct cam c = cam();
+    char s[sizeof g.cur_time];
+    int64_t k = x < 0 ? 0 : mouse_col(&c);
+    if (k <= 0) {
+        if (g.cur_x >= 0) term_unplace(t, IMG_CUR_TIME, 1);
+        g.cur_x = -1;
+        return;
+    }
+    time_text(s, sizeof s, k * z.h.dt, z.h.dt < 1000 * MS ? MS : 1000 * MS, 0);
+    int h = t->cell_h, w = (int)strlen(s) * f->w + 2 * (f->w + 1), at = x - w / 2;
+    at = at < 0 ? 0 : at > z.h.w - w ? z.h.w - w : at;
+    if (at < 0) return;
+    if (strcmp(s, g.cur_time)) {
+        uint8_t *px = malloc((size_t)w * h * 3);
+        if (!px) return;
+        rect(px, w, h, 0, 0, w, h, CUR_BG);
+        text(px, w, h, f->w + 1, h / 6 + (h - h / 6 - f->h) / 2, s, CUR_FG, f);
+        term_image(t, IMG_CUR_TIME, px, (size_t)w * 3, w, h, 0, 0, 0);
+        free(px);
+        strcpy(g.cur_time, s);
+        g.cur_x = -1;
+    }
+    if (at == g.cur_x) return;
+    term_place(t, IMG_CUR_TIME, 1, at / t->cell_w + 1, t->rows - 1, at % t->cell_w, 0, 0, 0, w, h, Z_CUR_TIME);
+    g.cur_x = at;
+}
+
 static void cross_draw(void) {
     struct term *t = &z.t;
-    int w = z.h.w, h = z.h.h, x = z.over == CHART ? z.mx : -1, y = z.over ? z.my : -1;
+    int w = z.h.w, h = z.h.h, x = z.over == CHART || z.over == TIME ? z.mx : -1, y = z.over == CHART || z.over == AXIS ? z.my : -1;
+    cross_time(x);
     if (z.over && !g.lines) {
         int most = w > h ? w : h;
         uint8_t *px = malloc((size_t)most * 3);
@@ -872,7 +1003,7 @@ static void layout(void) {
     double mid = heat_mid(&z.h);
     int digits = snprintf(probe, sizeof probe, "%.*f", z.precision, isnan(mid) ? 100000.0 : mid);
     z.axis_cols = t->gfx ? (axis_width(z.font, digits) + t->cell_w - 1) / t->cell_w : digits + 2;
-    int cols = t->cols - z.axis_cols, rows = t->rows - 1;
+    int cols = t->cols - z.axis_cols, rows = t->rows - 2;       /* the time axis and the status bar */
     if (cols < 4) cols = 4;
     if (rows < 2) rows = 2;
     z.h.min_px = !t->gfx ? 2 : t->cell_h >= 34 ? 10 : 5;
@@ -893,6 +1024,7 @@ static void layout(void) {
         g.mid_y = INT_MIN;
     }
     term_printf(t, "\033[0m\033[2J");
+    if (t->gfx) term_printf(t, "\033[%d;1H\033[48;2;%d;%d;%dm\033[K\033[0m", t->rows - 1, AXIS_BG[0], AXIS_BG[1], AXIS_BG[2]);
     z.bar[0] = 0;
     z.help_on = 0;
     center(!isnan(mid) ? mid : 0);
@@ -921,6 +1053,10 @@ static void status(struct term *t) {
         if (z.last_arrival && since > STALE)
             snprintf(feed, sizeof feed, "no data for %s", fmt_dur(since / (1000 * MS) * (1000 * MS), col));
         const char *sep = SEP;
+        char fps[16] = "";
+        z.fps = 0;
+        for (int i = 0; i < WIN; i++) z.fps += z.drawn[i] > n0 - 1000 * MS;
+        if (z.fps) snprintf(fps, sizeof fps, ", %d fps", z.fps);
         fmt_dur(z.h.dt, col);
         if (!z.live) {
             char back[32];
@@ -929,13 +1065,13 @@ static void status(struct term *t) {
         }
         if (z.fit) strcat(where, ", fit");
         if (z.replay)
-            snprintf(z.stats, sizeof z.stats, "replay %gx%s%s%s%s a column%sframe %s, worst %s", z.speed,
+            snprintf(z.stats, sizeof z.stats, "replay %gx%s%s%s%s a column%sframe %s, worst %s%s", z.speed,
                      z.paused ? (z.upto == z.tape.n ? ", end" : ", paused") : "", where, sep, col, sep,
-                     fmt_ns(win_p50(&z.frame_w), c), fmt_ns(win_max(&z.frame_w), d));
+                     fmt_ns(win_p50(&z.frame_w), c), fmt_ns(win_max(&z.frame_w), d), fps);
         else
-            snprintf(z.stats, sizeof z.stats, "%s%s%sexchange to screen %s%srelay to screen %s%s%s a column%sframe %s, worst %s",
+            snprintf(z.stats, sizeof z.stats, "%s%s%sexchange to screen %s%srelay to screen %s%s%s a column%sframe %s, worst %s%s",
                      feed, where, sep, fmt_ns(win_p50(&z.exch_w), a), sep, fmt_ns(win_p50(&z.screen_w), b), sep, col, sep,
-                     fmt_ns(win_p50(&z.frame_w), c), fmt_ns(win_max(&z.frame_w), d));
+                     fmt_ns(win_p50(&z.frame_w), c), fmt_ns(win_max(&z.frame_w), d), fps);
         z.stats_at = n0;
     }
     /* Too narrow for all of it: the last numbers go, one at a time, not half of one. */
@@ -964,7 +1100,7 @@ static void draw(void) {
     /* Early in a glide the chart under it can wait: another zoom might be right behind. */
     int what = glide.on && t0 - glide.t0 < GLIDE / 3 ? -1 : heat_compose(&z.h, changed);
     term_printf(t, "\033[?2026h");          /* the terminal shows it all at once */
-    if (t->gfx) gfx_draw(what, changed), cross_draw();
+    if (t->gfx) gfx_draw(what, changed), time_draw(), cross_draw();
     else cells_draw();
     tip_draw();
     help_draw();
@@ -974,6 +1110,7 @@ static void draw(void) {
 
     int64_t t1 = now(CLOCK_MONOTONIC);
     win_add(&z.frame_w, (double)(t1 - z.began));
+    z.drawn[z.frames++ % WIN] = t0;
     if (z.pending_recv && !glide.on) {      /* a glide covers what's new */
         int64_t wall = now(CLOCK_REALTIME);
         win_add(&z.screen_w, (double)(wall - z.pending_recv));
@@ -1085,13 +1222,15 @@ static void mouse(int b, int x, int y, int down) {
     if (!t->mouse_px && t->gfx) x = x * t->cell_w + t->cell_w / 2, y = y * t->cell_h + t->cell_h / 2;
     z.mx = x;
     z.my = t->gfx ? y : y * 2;
-    z.over = x < 0 || z.my < 0 || z.my >= z.h.h || x >= z.h.w + axis ? AWAY : x < z.h.w ? CHART : AXIS;
+    int row = t->gfx ? t->cell_h : 2;           /* the time axis is one tall */
+    z.over = x < 0 || z.my < 0 || z.my >= z.h.h + row || x >= z.h.w + axis ? AWAY
+           : z.my >= z.h.h ? x < z.h.w ? TIME : AWAY : x < z.h.w ? CHART : AXIS;
     if (b & 64) {                               /* scroll: 0 up, 1 down, 2 left, 3 right */
         if (!z.over) return;
         if (b & 2) {
             if (!(b & 1)) history();
             if (!z.live) z.et += (b & 1 ? 1 : -1) * z.h.w * TAP / 2;
-        } else if (z.over == AXIS || b & 16) {  /* on the axis or with ctrl: price */
+        } else if (z.over == AXIS || (z.over == CHART && b & 16)) {     /* on its axis or with ctrl: price */
             zoom_price(b & 1, z.my + .5);
         } else {
             zoom_time(b & 1, x);
@@ -1272,7 +1411,7 @@ static void usage(FILE *f) {
                "keys:  q quit, arrows pan (hold to keep going), + - time zoom, [ ] price zoom,\n"
                "       f back to now and fit the price, space pause, , . slower/faster (replay),\n"
                "       k all of these on screen\n"
-               "mouse: drag to pan, scroll to zoom time, ctrl+scroll or scroll on the axis for price\n");
+               "mouse: drag to pan, scroll to zoom time, ctrl+scroll or scroll on its axis for price\n");
 }
 
 int main(int argc, char **argv) {
@@ -1352,7 +1491,10 @@ int main(int argc, char **argv) {
             if (!z.paused) z.vnow += (int64_t)((t - z.wall) * z.speed);
             z.wall = t;
             while (z.upto < z.tape.n && z.tape.ev[z.upto].ts <= z.vnow) z.upto++;
-            if (z.upto == z.tape.n) z.paused = 1;
+            if (z.upto == z.tape.n) {           /* the end: stay there, nothing comes after it */
+                z.paused = 1;
+                if (z.upto && z.vnow > z.tape.ev[z.upto - 1].ts) z.vnow = z.tape.ev[z.upto - 1].ts;
+            }
             clock = z.vnow;
         } else {
             z.upto = z.tape.n;
@@ -1364,6 +1506,7 @@ int main(int argc, char **argv) {
         }
 
         if (!clock) continue;
+        if ((z.fps || z.frames == 1) && t - z.stats_at > 1000 * MS) z.dirty = 1;    /* stands still: no fps then */
         navigate((t - z.nav_at) / 1e9, clock / z.h.dt);
         z.nav_at = t;
         if (!z.rebuild && heat_goto(&z.h, &z.tape, z.upto, z.end)) z.dirty = 1;
