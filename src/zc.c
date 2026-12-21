@@ -217,9 +217,6 @@ static struct {
     int help, help_on;          /* the window with the keys: wanted, and on screen */
     int64_t ref_at, drawn_at, stats_at, began;  /* began: this frame, all the work for it included */
     struct win frame_w, screen_w, exch_w;
-    int64_t drawn[WIN];         /* when the last frames were: how many a second */
-    unsigned frames;
-    int fps;
 
     /* live */
     const char *host, *port, *symbol;
@@ -1079,10 +1076,9 @@ static void status(struct term *t) {
         if (z.last_arrival && since > STALE)
             snprintf(feed, sizeof feed, "no data for %s", fmt_dur(since / (1000 * MS) * (1000 * MS), col));
         const char *sep = SEP;
-        char fps[16] = "";
-        z.fps = 0;
-        for (int i = 0; i < WIN; i++) z.fps += z.drawn[i] > n0 - 1000 * MS;
-        if (z.fps) snprintf(fps, sizeof fps, ", %d fps", z.fps);
+        double frame = win_p50(&z.frame_w);
+        char fps[24] = "";                      /* as many as zc could draw: the terminal and the screen can't */
+        if (frame > 0) snprintf(fps, sizeof fps, frame < 1e6 ? " (%.1fk fps)" : " (%.0f fps)", (frame < 1e6 ? 1e6 : 1e9) / frame);
         fmt_dur(z.h.dt, col);
         if (!z.live) {
             char back[32];
@@ -1092,13 +1088,13 @@ static void status(struct term *t) {
         if (z.fit) strcat(where, ", fit");
         if (z.contrast) snprintf(where + strlen(where), sizeof where - strlen(where), ", contrast %+d", z.contrast);
         if (z.replay)
-            snprintf(z.stats, sizeof z.stats, "replay %gx%s%s%s%s a column%sframe %s, worst %s%s", z.speed,
-                     z.paused ? (z.upto == z.tape.n ? ", end" : ", paused") : "", where, sep, col, sep,
-                     fmt_ns(win_p50(&z.frame_w), c), fmt_ns(win_max(&z.frame_w), d), fps);
+            snprintf(z.stats, sizeof z.stats, "replay %gx%s%s%s%s a column%sframe %s%s, worst %s", z.speed,
+                     z.paused ? (z.upto == z.tape.n ? ", end" : ", paused") : "", where, sep, col, sep, fmt_ns(frame, c), fps,
+                     fmt_ns(win_max(&z.frame_w), d));
         else
-            snprintf(z.stats, sizeof z.stats, "%s%s%sexchange to screen %s%srelay to screen %s%s%s a column%sframe %s, worst %s%s",
+            snprintf(z.stats, sizeof z.stats, "%s%s%sexchange to screen %s%srelay to screen %s%s%s a column%sframe %s%s, worst %s",
                      feed, where, sep, fmt_ns(win_p50(&z.exch_w), a), sep, fmt_ns(win_p50(&z.screen_w), b), sep, col, sep,
-                     fmt_ns(win_p50(&z.frame_w), c), fmt_ns(win_max(&z.frame_w), d), fps);
+                     fmt_ns(frame, c), fps, fmt_ns(win_max(&z.frame_w), d));
         z.stats_at = n0;
     }
     /* Too narrow for all of it: the last numbers go, one at a time, not half of one. */
@@ -1137,7 +1133,6 @@ static void draw(void) {
 
     int64_t t1 = now(CLOCK_MONOTONIC);
     win_add(&z.frame_w, (double)(t1 - z.began));
-    z.drawn[z.frames++ % WIN] = t0;
     if (z.pending_recv && !glide.on) {      /* a glide covers what's new */
         int64_t wall = now(CLOCK_REALTIME);
         win_add(&z.screen_w, (double)(wall - z.pending_recv));
@@ -1539,7 +1534,7 @@ int main(int argc, char **argv) {
         int64_t sec = (z.replay ? z.vnow : now(CLOCK_REALTIME)) / (1000 * MS);
         if (sec != z.sec) z.sec = sec, z.dirty = 1;
         if (!clock) continue;
-        if ((z.fps || z.frames == 1) && t - z.stats_at > 1000 * MS) z.dirty = 1;    /* stands still: no fps then */
+        if (z.frame_w.n == 1 && t - z.stats_at > 1000 * MS) z.dirty = 1;    /* standing still: how long that took */
         navigate((t - z.nav_at) / 1e9, clock / z.h.dt);
         z.nav_at = t;
         if (!z.rebuild && heat_goto(&z.h, &z.tape, z.upto, z.end)) z.dirty = 1;
