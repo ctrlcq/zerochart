@@ -183,7 +183,7 @@ static struct {
     char *buf;
     size_t len, cap;
     uint64_t seq;
-    int64_t retry_at, pending_recv, pending_exch, last_ts, last_arrival;
+    int64_t retry_at, heard_at, pending_recv, pending_exch, last_ts, last_arrival;
 
     /* replay */
     struct zq_data file;
@@ -271,12 +271,16 @@ static void fit(int force) {
 
 /* ---- live */
 
+#define STALE (5000 * MS)       /* nothing new for this long: say so, and stop the clock */
+
 static int dial(void) {
     struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM }, *res;
     if (getaddrinfo(z.host, z.port, &hints, &res)) return -1;
     int fd = -1;
     for (struct addrinfo *ai = res; ai && fd < 0; ai = ai->ai_next) {
         fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+        struct timeval most = { .tv_sec = 1 };          /* connect stops the chart: not for long */
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &most, sizeof most);
         if (fd >= 0 && connect(fd, ai->ai_addr, ai->ai_addrlen)) { close(fd); fd = -1; }
     }
     freeaddrinfo(res);
@@ -289,6 +293,7 @@ static int dial(void) {
     int n = snprintf(sub, sizeof sub, "{\"op\": \"sub\", \"symbols\": [\"%s\"], \"history\": %lld}\n", z.symbol, secs);
     if (write(fd, sub, n) != n) { close(fd); return -1; }
     fcntl(fd, F_SETFL, O_NONBLOCK);
+    z.heard_at = now(CLOCK_MONOTONIC);
     return fd;
 }
 
@@ -381,6 +386,7 @@ static void live_read(void) {
         if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
         if (r <= 0) { lost("relay gone"); return; }
         z.len += (size_t)r;
+        z.heard_at = now(CLOCK_MONOTONIC);
         frames();
     }
 }
@@ -905,7 +911,10 @@ static int cells(const char *s) {
 static void status(struct term *t) {
     int64_t n0 = now(CLOCK_MONOTONIC);
     if (n0 - z.stats_at > 250 * MS || !z.stats[0]) {
-        char a[16], b[16], c[16], col[32], where[64] = "";
+        char a[16], b[16], c[16], col[32], where[64] = "", feed[48] = "live";
+        int64_t since = now(CLOCK_REALTIME) - z.last_arrival;
+        if (z.last_arrival && since > STALE)
+            snprintf(feed, sizeof feed, "no data for %s", fmt_dur(since / (1000 * MS) * (1000 * MS), col));
         const char *sep = SEP;
         fmt_dur(z.h.dt, col);
         if (!z.live) {
@@ -919,8 +928,8 @@ static void status(struct term *t) {
                      z.paused ? (z.upto == z.tape.n ? ", end" : ", paused") : "", where, sep, col, sep,
                      fmt_ns(win_p50(&z.draw_w), c));
         else
-            snprintf(z.stats, sizeof z.stats, "live%s%sexchange to screen %s%srelay to screen %s%s%s a column%sdraw %s",
-                     where, sep, fmt_ns(win_p50(&z.exch_w), a), sep, fmt_ns(win_p50(&z.screen_w), b), sep, col, sep,
+            snprintf(z.stats, sizeof z.stats, "%s%s%sexchange to screen %s%srelay to screen %s%s%s a column%sdraw %s",
+                     feed, where, sep, fmt_ns(win_p50(&z.exch_w), a), sep, fmt_ns(win_p50(&z.screen_w), b), sep, col, sep,
                      fmt_ns(win_p50(&z.draw_w), c));
         z.stats_at = n0;
     }
@@ -1343,7 +1352,10 @@ int main(int argc, char **argv) {
         } else {
             z.upto = z.tape.n;
             int64_t since = now(CLOCK_REALTIME) - z.last_arrival;
-            clock = z.last_ts ? z.last_ts + (since < 5000 * MS ? since : 5000 * MS) : 0;
+            clock = z.last_ts ? z.last_ts + (since < STALE ? since : STALE) : 0;
+            if (since > STALE && t - z.stats_at > 1000 * MS) z.dirty = 1;       /* counts up in the status bar */
+            /* a relay with nothing to say still says so every second, or is trying to reach Binance */
+            if (z.fd >= 0 && t - z.heard_at > 15000 * MS) lost("relay silent");
         }
 
         if (!clock) continue;
