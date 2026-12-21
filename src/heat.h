@@ -46,6 +46,7 @@ struct heat {
     double top, dp;             /* price at row 0 of what's kept, price per row */
     int view;                   /* the row at the top of the screen */
     float ref;                  /* this much liquidity is full colour */
+    double ref_dp;              /* the dp ref was taken at: rows twice as tall hold about twice as much */
     float *cell;                /* liquidity: hb per slot */
     uint8_t *pix;               /* the same, coloured: hb rows of w RGB pixels */
     uint8_t *comp;              /* what's drawn: pix, best bid/ask lines and trades. Same layout */
@@ -55,6 +56,13 @@ struct heat {
     int16_t *best_row[2];       /* best bid / ask row per slot, -1 when not kept */
     double *best_px[2];         /* and price, NAN when none */
     int64_t *slot_k;            /* which column each slot holds */
+    /* A column starts as a copy of the one before: only rows whose levels changed get summed
+     * again. prev is that column's slot, -1 when the next one has to sum every row. */
+    int64_t prev, row_b0, row_m; /* and the row layout it was summed with */
+    int *changed;               /* rows changed since, each once */
+    uint8_t *is_changed;
+    int nchanged;
+    int bulk;                   /* rebuilding: colour it all at the end, once */
     int64_t k;                  /* the newest column */
     int64_t keep_lo, keep_hi;   /* going back: columns already right, not redrawn */
     struct dot *dots;

@@ -51,10 +51,11 @@ static void ladder_clear(struct ladder *l) {
     l->hi = -1;
 }
 
-static void ladder_set(struct ladder *l, int side, double price, float size) {
-    if (!l->n && ladder_place(l, price)) return;
+/* Returns the slot it set, -1 if none. */
+static int64_t ladder_set(struct ladder *l, int side, double price, float size) {
+    if (!l->n && ladder_place(l, price)) return -1;
     int64_t i = tick_of(l, price) - l->base;
-    if (i < 0 || i >= l->n) return;
+    if (i < 0 || i >= l->n) return -1;
     l->size[side][i] = size;
     if (size > 0) {
         if (i < l->lo) l->lo = i;
@@ -68,39 +69,89 @@ static void ladder_set(struct ladder *l, int side, double price, float size) {
         if (size > 0 && i < *b) *b = i;
         else if (size == 0 && i == *b) while (*b < l->n && l->size[1][*b] == 0) ++*b;
     }
+    return i;
 }
 
 /* ---- colour: black, deep blue, blue, cyan, yellow, white, quiet to busy */
 
-static uint8_t lut[256][3];
+/* By liquidity over the reference, 0 to 1 in 4096 steps. The square root is in the table:
+ * it lifts thin levels out of the black. */
+#define SHADES 4096
+static uint8_t lut[SHADES][3];
 
 static void make_lut(void) {
     static const float stop[][4] = { { 0, 0, 0, 0 },        { .15f, 8, 16, 60 },    { .35f, 10, 70, 150 },
                                      { .55f, 0, 170, 190 }, { .78f, 235, 210, 60 }, { 1, 255, 255, 240 } };
-    for (int i = 0, s = 0; i < 256; i++) {
-        float x = i / 255.f;
+    for (int i = 0; i < SHADES; i++) {
+        float x = (int)(sqrtf(i / (float)(SHADES - 1)) * 255) / 255.f;
+        int s = 0;
         while (x > stop[s + 1][0]) s++;
         float f = (x - stop[s][0]) / (stop[s + 1][0] - stop[s][0]);
         for (int c = 0; c < 3; c++) lut[i][c] = (uint8_t)(stop[s][c + 1] + f * (stop[s + 1][c + 1] - stop[s][c + 1]));
     }
 }
 
+/* scale = (SHADES - 1) / ref. Locals all round below: writes through a byte pointer could
+ * change anything as far as the compiler knows, so fields would be reloaded every pixel. */
+static inline const uint8_t *shade(float v, float scale) {
+    float x = v * scale;
+    x = x > 0 ? x : 0;                          /* written so they become min/max, not branches */
+    x = x < SHADES - 1 ? x : SHADES - 1;
+    return lut[(int)x];
+}
+
 static void color(struct heat *h, int64_t slot) {
     const float *c = h->cell + slot * h->hb;
     uint8_t *p = h->pix + slot * 3;
     size_t stride = (size_t)h->w * 3;
-    float inv = 1 / h->ref;
-    for (int r = 0; r < h->hb; r++, p += stride) {
-        float v = c[r] * inv;
-        const uint8_t *k = lut[v <= 0 ? 0 : v >= 1 ? 255 : (int)(sqrtf(v) * 255)];
-        p[0] = k[0], p[1] = k[1], p[2] = k[2];
+    float scale = (SHADES - 1) / h->ref;
+    for (int r = 0, hb = h->hb; r < hb; r++, p += stride) memcpy(p, shade(c[r], scale), 3);
+}
+
+/* The column before, plus the rows that changed. Neighbours share cache lines, so the copy
+ * is cheap where colouring every row isn't. */
+static void color_from(struct heat *h, int64_t slot, int64_t prev) {
+    size_t stride = (size_t)h->w * 3;
+    uint8_t *pix = h->pix;
+    int hb = h->hb, n = h->nchanged;
+    const int *changed = h->changed;
+    if (prev != slot) {
+        const uint8_t *q = pix + prev * 3;
+        uint8_t *p = pix + slot * 3;
+        for (int r = 0; r < hb; r++) memcpy(p + r * stride, q + r * stride, 3);
+    }
+    const float *c = h->cell + slot * hb;
+    float scale = (SHADES - 1) / h->ref;
+    for (int i = 0; i < n; i++) memcpy(pix + changed[i] * stride + slot * 3, shade(c[changed[i]], scale), 3);
+}
+
+/* Columns s0..s1-1 at once, in 64x64 blocks: cells are stored down columns and pixels along
+ * rows, and a block of each fits in the L1 cache. */
+static void color_span(struct heat *h, int s0, int s1) {
+    size_t stride = (size_t)h->w * 3;
+    const float *cell = h->cell;
+    uint8_t *pix = h->pix;
+    int hb = h->hb;
+    float scale = (SHADES - 1) / h->ref;
+    for (int a = s0; a < s1; a += 64) {
+        int b = a + 64 < s1 ? a + 64 : s1;
+        for (int r0 = 0; r0 < hb; r0 += 64) {
+            int r1 = r0 + 64 < hb ? r0 + 64 : hb;
+            for (int s = a; s < b; s++) {
+                const float *c = cell + (size_t)s * hb;
+                uint8_t *p = pix + s * 3;
+                for (int r = r0; r < r1; r++) memcpy(p + r * stride, shade(c[r], scale), 3);
+            }
+        }
     }
 }
+
+static void color_all(struct heat *h) { color_span(h, 0, h->w); }
 
 /* ---- the heatmap */
 
 int heat_init(struct heat *h, double tick) {
-    if (!lut[255][0]) make_lut();
+    if (!lut[SHADES - 1][0]) make_lut();
     memset(h, 0, sizeof *h);
     h->book.tick = tick > 0 ? tick : 0.01;
     h->dt = 100000000;               /* 100 ms a column, Binance's pace */
@@ -111,6 +162,7 @@ int heat_init(struct heat *h, double tick) {
     h->dirty_hi = INT64_MIN;
     h->keep_lo = 1;
     h->keep_hi = 0;
+    h->prev = -1;
     return 0;
 }
 
@@ -120,6 +172,8 @@ static void free_view(struct heat *h) {
     free(h->comp);
     for (int s = 0; s < 2; s++) free(h->best_row[s]), free(h->best_px[s]);
     free(h->slot_k);
+    free(h->changed);
+    free(h->is_changed);
 }
 
 void heat_free(struct heat *h) {
@@ -132,15 +186,23 @@ void heat_free(struct heat *h) {
     free(h->cp);
 }
 
+/* No column to start from: the next one sums every row. */
+static void forget(struct heat *h) {
+    for (int i = 0; i < h->nchanged; i++) h->is_changed[h->changed[i]] = 0;
+    h->nchanged = 0;
+    h->prev = -1;
+}
+
+/* Nothing on screen holds a column any more. The cells and pixels stay: replay draws or
+ * clears every column before anything shows it. */
 static void blank(struct heat *h) {
-    memset(h->cell, 0, (size_t)h->w * h->hb * sizeof *h->cell);
-    memset(h->pix, 0, (size_t)h->w * h->hb * 3);
     for (int i = 0; i < h->w; i++) {
         h->slot_k[i] = INT64_MIN;
         h->best_row[0][i] = h->best_row[1][i] = -1;
         h->best_px[0][i] = h->best_px[1][i] = NAN;
     }
     h->all_dirty = 1;
+    forget(h);
 }
 
 static void mark(struct heat *h, int64_t a, int64_t b) {
@@ -163,16 +225,19 @@ int heat_resize(struct heat *h, int w, int rows) {
     h->h = rows;
     h->hb = rows * 3;
     h->view = rows;
-    h->cell = malloc((size_t)w * h->hb * sizeof *h->cell);
-    h->pix = malloc((size_t)w * h->hb * 3);
+    h->cell = calloc((size_t)w * h->hb, sizeof *h->cell);
+    h->pix = calloc((size_t)w * h->hb, 3);
     h->comp = calloc((size_t)w * h->hb, 3);
     for (int s = 0; s < 2; s++) {
         h->best_row[s] = malloc((size_t)w * sizeof(int16_t));
         h->best_px[s] = malloc((size_t)w * sizeof(double));
     }
     h->slot_k = malloc((size_t)w * sizeof(int64_t));
+    h->changed = malloc((size_t)h->hb * sizeof(int));
+    h->is_changed = calloc((size_t)h->hb, 1);
+    h->nchanged = 0;
     if (!h->cell || !h->pix || !h->comp || !h->best_row[0] || !h->best_row[1] || !h->best_px[0] || !h->best_px[1] ||
-        !h->slot_k)
+        !h->slot_k || !h->changed || !h->is_changed)
         return -1;
     blank(h);
     return 0;
@@ -181,6 +246,30 @@ int heat_resize(struct heat *h, int w, int rows) {
 static int row_of(const struct heat *h, double price) {
     double r = (h->top - price) / h->dp;
     return r >= 0 && r < h->hb ? (int)r : -1;
+}
+
+/* Ladder slot i changed: so did its row. Past a quarter of the rows, summing them all is
+ * as quick. */
+static void touch(struct heat *h, int64_t i) {
+    if (h->prev < 0) return;
+    int64_t d = h->row_b0 - 1 - i, r = d / h->row_m;
+    if (d < 0 || r >= h->hb || h->is_changed[r]) return;
+    if (h->nchanged >= h->hb / 4) { forget(h); return; }
+    h->is_changed[r] = 1;
+    h->changed[h->nchanged++] = (int)r;
+}
+
+/* Ladder slots b-m..b-1, 8 sums side by side so it vectorises. Both ways of making a column
+ * use this, so they add in the same order and come out the same. */
+static float row_sum(const struct ladder *l, int64_t b, int64_t m) {
+    int64_t a = b - m, e = b < l->n ? b : l->n, i = a < 0 ? 0 : a;
+    float acc[8] = { 0 };
+    for (; i + 8 <= e; i += 8)
+        for (int j = 0; j < 8; j++) acc[j] += l->size[0][i + j] + l->size[1][i + j];
+    float sum = 0;
+    for (; i < e; i++) sum += l->size[0][i] + l->size[1][i];
+    for (int j = 0; j < 8; j++) sum += acc[j];
+    return sum;
 }
 
 /* Column k becomes the book as it is now: every row sums the levels in its price range. */
@@ -194,23 +283,23 @@ static void raster(struct heat *h, int64_t k) {
     if (!l->n) {
         memset(col, 0, (size_t)h->hb * sizeof *col);
         color(h, slot);
+        forget(h);
         return;
     }
-    int64_t m = llround(h->dp / l->tick);
-    if (m >= 1 && fabs(m * l->tick - h->dp) < l->tick * 1e-6) {
-        /* each row is m whole ticks: walk down the ladder once, 8 sums side by side so it
-         * vectorises */
-        int64_t b = llround(h->top / l->tick) - l->base;
-        for (int r = 0; r < h->hb; r++, b -= m) {
-            int64_t a = b - m, e = b < l->n ? b : l->n, i = a < 0 ? 0 : a;
-            float acc[8] = { 0 };
-            for (; i + 8 <= e; i += 8)
-                for (int j = 0; j < 8; j++) acc[j] += l->size[0][i + j] + l->size[1][i + j];
-            float sum = 0;
-            for (; i < e; i++) sum += l->size[0][i] + l->size[1][i];
-            for (int j = 0; j < 8; j++) sum += acc[j];
-            col[r] = sum;
+    int64_t m = llround(h->dp / l->tick), prev = h->prev;
+    int whole = m >= 1 && fabs(m * l->tick - h->dp) < l->tick * 1e-6, incremental = 0;
+    if (whole) {
+        /* each row is m whole ticks */
+        int64_t b0 = llround(h->top / l->tick) - l->base;
+        if (prev >= 0 && h->row_m == m && h->row_b0 == b0) {
+            if (prev != slot) memcpy(col, h->cell + prev * h->hb, (size_t)h->hb * sizeof *col);
+            for (int i = 0; i < h->nchanged; i++) col[h->changed[i]] = row_sum(l, b0 - h->changed[i] * m, m);
+            incremental = 1;
+        } else {
+            for (int r = 0; r < h->hb; r++) col[r] = row_sum(l, b0 - r * m, m);
         }
+        h->row_b0 = b0;
+        h->row_m = m;
     } else for (int r = 0; r < h->hb; r++) {   /* zoomed in past a tick a row */
         double hi = h->top - r * h->dp, lo = hi - h->dp;
         int64_t a = (int64_t)ceil(lo / l->tick - 1e-9) - l->base, b = (int64_t)ceil(hi / l->tick - 1e-9) - l->base;
@@ -229,7 +318,12 @@ static void raster(struct heat *h, int64_t k) {
         h->best_px[1][slot] = (l->best[1] + l->base) * l->tick;
         h->best_row[1][slot] = (int16_t)row_of(h, h->best_px[1][slot]);
     }
-    color(h, slot);
+    if (!h->bulk) {                             /* a rebuild colours them all at the end */
+        if (incremental) color_from(h, slot, prev);
+        else color(h, slot);
+    }
+    forget(h);
+    if (whole) h->prev = slot;  /* the next column starts from this one */
 }
 
 /* The columns before k are done: they get the book as it is. Columns before `from` would
@@ -304,6 +398,7 @@ static void checkpoint(struct heat *h) {
 static void restore(struct heat *h, const struct checkpoint *c) {
     struct ladder *l = &h->book;
     ladder_clear(l);
+    forget(h);
     for (int s = 0; s < 2; s++)
         for (size_t i = 0; i < c->n[s]; i++) {
             int64_t at = c->at[s][i];
@@ -332,10 +427,11 @@ static int apply(struct heat *h, const struct tape *t, size_t n, int64_t end, in
         h->clock = clock;
         advance_to(h, k, from);
         int a = zq_action(e);
-        if (a == ZQ_R) ladder_clear(&h->book);
-        else if (a == ZQ_A || a == ZQ_M) ladder_set(&h->book, zq_side(e), e->price, (float)e->size);
-        else if (a == ZQ_C) ladder_set(&h->book, zq_side(e), e->price, 0);
-        else if (a == ZQ_T) add_dot(h, k, e);
+        if (a == ZQ_R) ladder_clear(&h->book), forget(h);
+        else if (a == ZQ_A || a == ZQ_M || a == ZQ_C) {
+            int64_t i = ladder_set(&h->book, zq_side(e), e->price, a == ZQ_C ? 0 : (float)e->size);
+            if (i >= 0) touch(h, i);
+        } else if (a == ZQ_T) add_dot(h, k, e);
     }
     advance_to(h, end, from);
     if (h->cursor == start && h->k == k0) return 0;
@@ -348,15 +444,7 @@ static int apply(struct heat *h, const struct tape *t, size_t n, int64_t end, in
 static void replay(struct heat *h, const struct tape *t, size_t n, int64_t end) {
     int64_t first = end - h->w + 1, last = h->keep_lo <= h->keep_hi ? h->keep_lo - 1 : end;
     size_t stride = (size_t)h->w * 3;
-    for (int64_t k = first; k <= last; k++) {   /* columns not kept start empty: some get no data */
-        if (k < 0) continue;
-        int64_t s = k % h->w;
-        h->slot_k[s] = INT64_MIN;
-        h->best_row[0][s] = h->best_row[1][s] = -1;
-        h->best_px[0][s] = h->best_px[1][s] = NAN;
-        memset(h->cell + s * h->hb, 0, (size_t)h->hb * sizeof *h->cell);
-        for (int r = 0; r < h->hb; r++) memset(h->pix + r * stride + s * 3, 0, 3);
-    }
+    forget(h);
     mark(h, first, last);
     size_t i = h->ncp;
     while (i > 0 && h->cp[i - 1].clock / h->dt >= first - reach(h)) i--;
@@ -364,6 +452,7 @@ static void replay(struct heat *h, const struct tape *t, size_t n, int64_t end) 
         restore(h, &h->cp[i - 1]);
     } else {                                    /* nothing that early: from the start */
         ladder_clear(&h->book);
+        forget(h);
         h->cursor = 0;
         h->clock = 0;
         h->trade_avg = 0;
@@ -379,6 +468,16 @@ static void replay(struct heat *h, const struct tape *t, size_t n, int64_t end) 
     if (h->clock > 0) h->k = from_col;          /* the columns from here on get drawn again */
     else h->k = h->cursor < n ? t->ev[h->cursor].ts / h->dt : end;
     if (h->k > end) h->k = end;
+    /* Every column from h->k on gets drawn. The ones before it on screen, and not kept, have
+     * no data: they start empty. */
+    for (int64_t k = first < 0 ? 0 : first, stop = last < h->k - 1 ? last : h->k - 1; k <= stop; k++) {
+        int64_t s = k % h->w;
+        h->slot_k[s] = INT64_MIN;
+        h->best_row[0][s] = h->best_row[1][s] = -1;
+        h->best_px[0][s] = h->best_px[1][s] = NAN;
+        memset(h->cell + s * h->hb, 0, (size_t)h->hb * sizeof *h->cell);
+        for (int r = 0; r < h->hb; r++) memset(h->pix + r * stride + s * 3, 0, 3);
+    }
     apply(h, t, n, end, first);
     raster(h, h->k);
     h->keep_lo = 1;
@@ -394,14 +493,23 @@ int heat_goto(struct heat *h, const struct tape *t, size_t n, int64_t end) {
 }
 
 void heat_rebuild(struct heat *h, const struct tape *t, size_t n, int64_t end) {
+    double tick = h->book.tick, was = h->ref_dp > tick ? h->ref_dp : tick, is = h->dp > tick ? h->dp : tick;
+    if (h->ref_dp > 0) h->ref *= (float)(is / was);    /* zoomed: so the scale doesn't jump */
+    h->ref_dp = h->dp;
     blank(h);
     h->ndots = 0;           /* their columns may be another size now; replay makes the ones on screen */
+    h->bulk = 1;
     replay(h, t, n, end);
+    h->bulk = 0;
+    float ref = heat_sample_ref(h);             /* the colour scale first, so it's coloured once */
+    if (ref > 0 && fabsf(ref / h->ref - 1) >= 0.3f) h->ref = ref, h->ref_dp = h->dp;
+    color_all(h);
 }
 
 void heat_center(struct heat *h, double price) {
     h->top = ceil((price + 0.5 * h->hb * h->dp) / h->book.tick) * h->book.tick;
     h->view = (h->hb - h->h) / 2;
+    forget(h);
 }
 
 double heat_mid(const struct heat *h) {
@@ -447,7 +555,8 @@ float heat_sample_ref(const struct heat *h) {
 int heat_set_ref(struct heat *h, float ref) {
     if (ref <= 0 || fabsf(ref / h->ref - 1) < 0.3f) return 0;
     h->ref = ref;
-    for (int64_t s = 0; s < h->w; s++) color(h, s);
+    h->ref_dp = h->dp;
+    color_all(h);
     h->all_dirty = 1;
     return 1;
 }
@@ -492,18 +601,12 @@ static void dot_column(struct heat *h, const struct dot *d, int64_t k, uint8_t *
     }
 }
 
-static void compose(struct heat *h, int64_t k) {
+/* Best bid and ask, and the trades, over column k: its heatmap is in comp already. */
+static void overlay(struct heat *h, int64_t k) {
     int64_t slot = k % h->w;
     size_t stride = (size_t)h->w * 3;
     uint8_t *col = h->comp + slot * 3;
-    const uint8_t *src = h->pix + slot * 3;
-    int have = h->slot_k[slot] == k;
-    for (int r = 0; r < h->hb; r++) {
-        uint8_t *p = col + r * stride;
-        if (have) memcpy(p, src + r * stride, 3);
-        else p[0] = p[1] = p[2] = 0;
-    }
-    if (have) {
+    if (h->slot_k[slot] == k) {
         int64_t ps = (k - 1) % h->w;
         int prev_ok = k >= 1 && h->slot_k[ps] == k - 1;
         for (int s = 0; s < 2; s++) {                  /* best bid and ask, joined to the column before */
@@ -523,18 +626,36 @@ static void compose(struct heat *h, int64_t k) {
     for (size_t i = lo; i < h->ndots && h->dots[i].col <= k + reach(h); i++) dot_column(h, &h->dots[i], k, col);
 }
 
+/* A column's heatmap into comp, black if the slot doesn't hold it. */
+static void base(struct heat *h, int64_t k) {
+    int64_t slot = k % h->w;
+    size_t stride = (size_t)h->w * 3;
+    uint8_t *p = h->comp + slot * 3;
+    const uint8_t *q = h->pix + slot * 3;
+    if (h->slot_k[slot] == k)
+        for (int r = 0, hb = h->hb; r < hb; r++) memcpy(p + r * stride, q + r * stride, 3);
+    else
+        for (int r = 0, hb = h->hb; r < hb; r++) memset(p + r * stride, 0, 3);
+}
+
 int heat_compose(struct heat *h, int64_t *lo, int64_t *hi) {
     int64_t first = h->k - h->w + 1;
     if (first < 0) first = 0;
     int all = h->all_dirty;
     int64_t a = all ? first : h->dirty_lo > first ? h->dirty_lo : first, b = all || h->dirty_hi > h->k ? h->k : h->dirty_hi;
-    if (all) memset(h->comp, 0, (size_t)h->w * h->hb * 3);
     h->all_dirty = 0;
     h->dirty_lo = INT64_MAX;
     h->dirty_hi = INT64_MIN;
-    if (a > b) return all ? 2 : 0;
-    for (int64_t k = a; k <= b; k++) compose(h, k);
+    if (all) {                                  /* the heatmap in one go, then the rest on top */
+        memcpy(h->comp, h->pix, (size_t)h->w * h->hb * 3);
+        for (int64_t k = h->k - h->w + 1; k <= h->k; k++)
+            if (k < 0 || h->slot_k[k % h->w] != k) base(h, k < 0 ? k + h->w : k);
+        for (int64_t k = a; k <= b; k++) overlay(h, k);
+        return 2;
+    }
+    if (a > b) return 0;
+    for (int64_t k = a; k <= b; k++) base(h, k), overlay(h, k);
     *lo = a;
     *hi = b;
-    return all ? 2 : 1;
+    return 1;
 }

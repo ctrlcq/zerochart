@@ -9,12 +9,12 @@
 
 #include "../src/heat.h"
 
-static int setup(struct heat *h, const struct zq_data *d, int64_t dt) {
+static int setup(struct heat *h, const struct zq_data *d, int64_t dt, double dp) {
     heat_init(h, 0.01);
     h->dt = dt;
     if (heat_resize(h, 700, 300)) return -1;
     h->dot = 4;
-    h->dp = 0.04;
+    h->dp = dp;
     struct tape t = { .ev = d->events, .n = d->count };
     int64_t k = (d->events[d->count / 2].ts) / dt;
     heat_goto(h, &t, t.n, k);
@@ -33,19 +33,26 @@ int main(int argc, char **argv) {
         return 1;
     }
     int jumps = argc > 2 ? atoi(argv[2]) : 200, bad = 0;
-    int64_t dts[] = { 25000000, 100000000, 1000000000 };
+    /* time per column and price per row: 4 ticks a row, 13 (columns made from the one before
+     * matter most there), and a fifth of a tick (they can't be) */
+    const struct { int64_t dt; double dp; } cases[] = {
+        { 25000000, 0.04 }, { 100000000, 0.04 }, { 1000000000, 0.04 }, { 100000000, 0.13 }, { 100000000, 0.002 },
+    };
     struct tape t = { .ev = d.events, .n = d.count };
     srand(1);
-    for (int z = 0; z < 3; z++) {
-        struct heat a, b;                       /* a jumps around, b is drawn from scratch */
-        setup(&a, &d, dts[z]);
-        setup(&b, &d, dts[z]);
+    for (size_t z = 0; z < sizeof cases / sizeof *cases; z++) {
+        int64_t dt = cases[z].dt;
+        struct heat a, b;                      /* a jumps around, b is drawn from scratch */
+        setup(&a, &d, cases[z].dt, cases[z].dp);
+        setup(&b, &d, cases[z].dt, cases[z].dp);
         b.top = a.top;
         b.view = a.view;
-        int64_t lo = d.events[0].ts / dts[z] + 10, hi = d.events[d.count - 1].ts / dts[z];
+        int64_t lo = d.events[0].ts / dt + 10, hi = d.events[d.count - 1].ts / dt;
         int64_t prev = (lo + hi) / 2, x0, y0;
         heat_rebuild(&a, &t, t.n, prev);
         heat_compose(&a, &x0, &y0);
+        b.ref = a.ref;
+        b.ref_dp = a.ref_dp;
         uint8_t *m = malloc((size_t)a.w * a.hb * 3);
         memcpy(m, a.comp, (size_t)a.w * a.hb * 3);
         for (int i = 0; i < jumps; i++) {
@@ -68,6 +75,10 @@ int main(int argc, char **argv) {
                     for (int r = 0; r < a.hb; r++) memcpy(m + r * stride + k % a.w * 3, a.comp + r * stride + k % a.w * 3, 3);
             heat_rebuild(&b, &t, t.n, end);
             heat_compose(&b, &x, &y);
+            if (heat_set_ref(&a, b.ref)) {      /* a rebuild picks its colour scale: zc does that each second */
+                heat_compose(&a, &x, &y);
+                memcpy(m, a.comp, n);
+            }
             for (size_t j = 0; j < n; j++) diff += m[j] != b.comp[j];
             if (diff || a.k != b.k || heat_mid(&a) != heat_mid(&b)) {
                 if (bad < 5) {
@@ -80,15 +91,15 @@ int main(int argc, char **argv) {
                         }
                     printf("dt %lld ms, jump %d (by %lld): %zu bytes differ, %lld..%lld columns from the right, "
                            "%zu vs %zu dots\n",
-                           (long long)(dts[z] / 1000000), i, (long long)(end - prev), diff, (long long)c0,
+                           (long long)(dt / 1000000), i, (long long)(end - prev), diff, (long long)c0,
                            (long long)c1, a.ndots, b.ndots);
                 }
                 bad++;
             }
             prev = end;
         }
-        printf("dt %4lld ms: %d jumps, %zu checkpoints, %d wrong so far\n", (long long)(dts[z] / 1000000), jumps,
-               a.ncp, bad);
+        printf("dt %4lld ms, %5.3f a row: %d jumps, %zu checkpoints, %d wrong so far\n", (long long)(dt / 1000000),
+               cases[z].dp, jumps, a.ncp, bad);
         heat_free(&a);
         heat_free(&b);
         free(m);

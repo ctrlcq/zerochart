@@ -252,15 +252,18 @@ static void center(double price) {
 
 /* Fit the price range on screen with 10% to spare top and bottom. It only re-zooms when it's
  * clearly off (over 90% or under 40% of the height) and otherwise just slides, so it doesn't
- * keep jumping. */
+ * keep jumping. Outgrown, it leaves more room (70%): a move that keeps going would need
+ * another re-zoom, and each one redraws everything. */
 static void fit(int force) {
     struct heat *h = &z.h;
     double lo, hi;
     if (!h->top || !heat_range(h, &lo, &hi)) return;
-    double range = hi - lo, want = dp_snap(range / 0.8 / h->h);
+    double range = hi - lo;
+    int big = range > 0.9 * h->h * h->dp;
+    double want = dp_snap(range / (big && !force ? 0.7 : 0.8) / h->h);
     if (want < h->book.tick) want = h->book.tick;
     double top = h->top - z.vt * h->dp, r_hi = (top - hi) / h->dp, r_lo = (top - lo) / h->dp;
-    int big = range > 0.9 * h->h * h->dp, small = range < 0.4 * h->h * h->dp && want < h->dp;
+    int small = range < 0.4 * h->h * h->dp && want < h->dp;
     int off = r_hi < 0.05 * h->h || r_lo > 0.95 * h->h;
     if ((force || big || small) && fabs(want - h->dp) > h->book.tick * 1e-6) {
         h->dp = want;
@@ -362,6 +365,7 @@ enum { IMG_AXIS = 2, IMG_MID = 3, IMG_STRIP = 100 };
 
 static struct {
     int strips, split;          /* how many; the one the ring's seam cuts in two */
+    int band_lo, band_hi;       /* rows kitty has right, for every column */
     int64_t s0;                 /* slot of the oldest column, at the left edge */
     int view, axis_view, mid_y, img_cols, ax_w;
     double axis_top, axis_dp;
@@ -382,26 +386,57 @@ static void strip_at(unsigned id, unsigned pid, int x, int sx, int sw) {
     term_place(&z.t, id, pid, x / z.t.cell_w + 1, 1, x % z.t.cell_w, 0, sx, z.h.view, sw, z.h.h, 0);
 }
 
+/* rows r0..r1-1 of every strip */
+static void send_rows(int r0, int r1) {
+    struct heat *h = &z.h;
+    size_t stride = (size_t)h->w * 3;
+    for (int j = 0; j < g.strips && r0 < r1; j++)
+        term_image(&z.t, IMG_STRIP + j, h->comp + r0 * stride + (size_t)j * SW * 3, stride,
+                   j * SW + SW <= h->w ? SW : h->w - j * SW, r1 - r0, 1, 0, r0);
+}
+
 static void gfx_draw(int what, int64_t lo, int64_t hi) {
     struct heat *h = &z.h;
     struct term *t = &z.t;
     int w = h->w, n = (w + SW - 1) / SW, moved = 0;
     size_t stride = (size_t)w * 3;
-    if (what == 2 || g.strips != n) {           /* everything, from scratch */
+    /* kitty gets the rows on screen and an eighth of a screen either side, not all 3 screens
+     * kept: a full redraw sends a third. Scrolling past that sends the rows it reaches. */
+    int pad = h->h / 8, want_lo = h->view - pad, want_hi = h->view + h->h + pad;
+    if (want_lo < 0) want_lo = 0;
+    if (want_hi > h->hb) want_hi = h->hb;
+    if (g.strips != n) {                        /* new images, all of it */
         gfx_forget_all();
         for (int j = 0; j < n; j++)
             term_image(t, IMG_STRIP + j, h->comp + (size_t)j * SW * 3, stride, j * SW + SW <= w ? SW : w - j * SW, h->hb,
                        0, 0, 0);
         g.strips = n;
+        g.band_lo = 0;
+        g.band_hi = h->hb;
         g.axis_top = NAN;
         moved = 1;
+    } else if (what == 2) {                     /* everything changed */
+        send_rows(want_lo, want_hi);
+        g.band_lo = want_lo;
+        g.band_hi = want_hi;
     } else if (what == 1) {                     /* only what changed: a column or a few */
         if (hi - lo >= w) lo = hi - w + 1;
         for (int64_t k = lo; k <= hi;) {
             int slot = (int)(k % w), j = slot / SW, end = j * SW + SW < w ? j * SW + SW : w;
             int run = end - slot < hi - k + 1 ? end - slot : (int)(hi - k + 1);
-            term_image(t, IMG_STRIP + j, h->comp + (size_t)slot * 3, stride, run, h->hb, 1, slot - j * SW, 0);
+            term_image(t, IMG_STRIP + j, h->comp + (size_t)g.band_lo * stride + (size_t)slot * 3, stride, run,
+                       g.band_hi - g.band_lo, 1, slot - j * SW, g.band_lo);
             k += run;
+        }
+    }
+    if (h->view < g.band_lo || h->view + h->h > g.band_hi) {   /* scrolled off what kitty has */
+        if (want_hi < g.band_lo || want_lo > g.band_hi) {
+            send_rows(want_lo, want_hi);
+            g.band_lo = want_lo;
+            g.band_hi = want_hi;
+        } else {
+            if (want_lo < g.band_lo) send_rows(want_lo, g.band_lo), g.band_lo = want_lo;
+            if (want_hi > g.band_hi) send_rows(g.band_hi, want_hi), g.band_hi = want_hi;
         }
     }
     int64_t s0 = (h->k + 1) % w;
@@ -728,7 +763,6 @@ static int ppm(const char *out, int w, int h, double at) {
     int64_t t0 = now(CLOCK_MONOTONIC);
     heat_rebuild(&z.h, &z.tape, upto, right);
     int64_t t1 = now(CLOCK_MONOTONIC);
-    heat_set_ref(&z.h, heat_sample_ref(&z.h));
     int64_t a, b, t2 = now(CLOCK_MONOTONIC);
     heat_compose(&z.h, &a, &b);
     int64_t t3 = now(CLOCK_MONOTONIC);
@@ -754,8 +788,9 @@ static int ppm(const char *out, int w, int h, double at) {
 
 static void usage(FILE *f) {
     fprintf(f, "usage: zc [-h host] [-p port] [symbol]   live from zqd (default binance:BTCUSDT on 127.0.0.1)\n"
-               "       zc file.zq                        replay a recording\n"
+               "       zc [-a secs] file.zq              replay a recording\n"
                "       zc -P out.ppm [-g WxH] [-a secs] [-d ms] file.zq   one frame to a file\n"
+               "  -a s    start this many seconds in (default: the start, or the end for -P)\n"
                "  -d ms   time per column (default 100)\n"
                "  -r x    replay speed (default 1)\n"
                "keys:  q quit, arrows pan (hold to keep going), + - time zoom, [ ] price zoom,\n"
@@ -809,7 +844,7 @@ int main(int argc, char **argv) {
     sigaction(SIGHUP, &sa, NULL);
     snprintf(z.note, sizeof z.note, z.replay ? "" : "waiting for the book");
     z.wall = now(CLOCK_MONOTONIC);
-    if (z.replay && z.tape.n) z.vnow = z.tape.ev[0].ts;
+    if (z.replay && z.tape.n) z.vnow = z.tape.ev[0].ts + (int64_t)(at * 1e9);
 
     while (!quit) {
         int64_t t = now(CLOCK_MONOTONIC);
@@ -854,7 +889,7 @@ int main(int argc, char **argv) {
             heat_rebuild(&z.h, &z.tape, z.upto, z.end);
             z.rebuild = 0;
             z.dirty = 1;
-            z.ref_at = 0;
+            z.ref_at = t;                       /* it picked its colour scale */
         }
         if (t - z.ref_at > 1000 * MS) {          /* colour scale: checked every second, changed rarely */
             z.ref_at = t;
