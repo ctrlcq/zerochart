@@ -15,6 +15,8 @@
 
 static struct termios saved;
 
+static void shm_name(const struct term *t, char *name) { snprintf(name, 64, "/zc-%d-%u", (int)getpid(), t->frame); }
+
 static void put(struct term *t, const void *p, size_t n) {
     if (t->out_len + n > t->out_cap) {
         size_t cap = t->out_cap ? t->out_cap : 1 << 16;
@@ -125,35 +127,61 @@ void term_close(struct term *t) {
     term_printf(t, "\033[0m\033[?25h\033[?1049l");
     term_flush(t);
     tcsetattr(0, TCSAFLUSH, &saved);
-    if (t->gfx == GFX_SHM && t->canvas) munmap(t->canvas, t->canvas_cap);
-    else free(t->canvas);
+    if (t->gfx == GFX_SHM && t->canvas) {         /* prepared, never sent: nobody else will delete it */
+        char name[64];
+        shm_name(t, name);
+        munmap(t->canvas, t->canvas_cap);
+        shm_unlink(name);
+    } else {
+        free(t->canvas);
+    }
     free(t->out);
 }
 
-/* With shm every frame is a fresh shared memory object: the terminal reads it, then deletes it. */
+/* A fresh shared memory object, its pages already faulted in so drawing never waits on the kernel. */
+static int shm_make(struct term *t, size_t need) {
+    char name[64];
+    t->frame++;
+    shm_name(t, name);
+    int fd = shm_open(name, O_CREAT | O_RDWR | O_EXCL, 0600);
+    if (fd >= 0 && !ftruncate(fd, (off_t)need)) {
+        void *m = mmap(NULL, need, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, 0);
+        close(fd);
+        if (m != MAP_FAILED) {
+            t->canvas = m;
+            t->canvas_cap = need;
+            return 0;
+        }
+    } else if (fd >= 0) {
+        close(fd);
+    }
+    shm_unlink(name);
+    t->canvas = NULL;
+    t->canvas_cap = 0;
+    return -1;
+}
+
+void term_prepare(struct term *t) {
+    if (t->gfx == GFX_SHM && !t->canvas && t->cw) shm_make(t, (size_t)t->cw * t->ch * 3);
+}
+
+/* With shm every frame is a fresh shared memory object: the terminal reads it, then deletes
+ * it. term_prepare makes the next one ahead of time. */
 uint8_t *term_canvas(struct term *t, int w, int h) {
     size_t need = (size_t)w * h * 3;
     t->cw = w;
     t->ch = h;
     if (t->gfx == GFX_SHM) {
-        char name[64];
-        snprintf(name, sizeof name, "/zc-%d-%u", (int)getpid(), ++t->frame);
-        int fd = shm_open(name, O_CREAT | O_RDWR | O_EXCL, 0600);
-        if (fd >= 0 && !ftruncate(fd, (off_t)need)) {
-            void *m = mmap(NULL, need, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            close(fd);
-            if (m != MAP_FAILED) {
-                t->canvas = m;
-                t->canvas_cap = need;
-                return t->canvas;
-            }
-        } else if (fd >= 0) {
-            close(fd);
+        if (t->canvas && t->canvas_cap == need) return t->canvas;
+        if (t->canvas) {                 /* prepared for another size */
+            char name[64];
+            shm_name(t, name);
+            munmap(t->canvas, t->canvas_cap);
+            shm_unlink(name);
+            t->canvas = NULL;
         }
-        shm_unlink(name);
+        if (!shm_make(t, need)) return t->canvas;
         t->gfx = GFX_DIRECT;            /* shm stopped working: send the pixels instead */
-        t->canvas = NULL;
-        t->canvas_cap = 0;
     }
     if (need > t->canvas_cap) {
         free(t->canvas);
@@ -186,12 +214,12 @@ void term_present(struct term *t) {
     if (t->gfx == GFX_NONE) { present_cells(t); return; }
     if (t->gfx == GFX_SHM) {
         char name[64], b64[128];
-        snprintf(name, sizeof name, "/zc-%d-%u", (int)getpid(), t->frame);
-        munmap(t->canvas, t->canvas_cap);
-        t->canvas = NULL;
+        shm_name(t, name);
         b64[base64((const uint8_t *)name, strlen(name), b64)] = 0;
         term_printf(t, "\033[H\033_Ga=T,f=24,s=%d,v=%d,t=s,S=%zu,i=1,p=1,q=2,C=1;%s\033\\", t->cw, t->ch,
                     t->canvas_cap, b64);
+        munmap(t->canvas, t->canvas_cap);
+        t->canvas = NULL;
         t->canvas_cap = 0;
         return;
     }

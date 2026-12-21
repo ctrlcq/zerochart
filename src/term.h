@@ -22,5 +22,7 @@ void term_size(struct term *t);
 uint8_t *term_canvas(struct term *t, int w, int h);
 /* The canvas at the top left: pixels if the terminal can, else ▀ half blocks (2 rows a cell). */
 void term_present(struct term *t);
+/* Get the next canvas ready while nothing's waiting on it. */
+void term_prepare(struct term *t);
 void term_printf(struct term *t, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void term_flush(struct term *t);

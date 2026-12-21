@@ -21,33 +21,44 @@ struct ladder {
     int64_t best[2];            /* slot of the best bid (-1: none) and best ask (n: none) */
 };
 
-struct dot { int64_t col; double price; float size; uint8_t side; };
+/* Trades at one price in one column. The scale is the average trade when it started, so it
+ * never changes size afterwards. */
+struct dot { int64_t col; double price; float buy, sell, scale; };
 
-/* A heatmap: one pixel column per dt of time, one row per dp of price. Columns are a ring,
- * absolute column k lives in slot k % w, so time moving on never copies anything. */
+/* A heatmap: one pixel column per dt, one row per dp. Columns are a ring (column k lives in
+ * slot k % w), so time moving on only colours the newest one. It keeps 3x the rows shown,
+ * so following the price moves `view` and redraws nothing. */
 struct heat {
-    int w, h;
+    int w, h, hb;               /* columns, rows shown, rows kept */
     int64_t dt;                 /* ns per column */
-    double top, dp;             /* price at the top edge, price per row */
-    float *cell;                /* w * h, one column after another */
-    int16_t *best_row[2];       /* best bid / ask per column, -1 when off screen */
-    int64_t *slot_k;            /* which column each slot holds right now */
+    double top, dp;             /* price at row 0 of what's kept, price per row */
+    int view;                   /* the row at the top of the screen */
+    float ref;                  /* this much liquidity is full colour */
+    float *cell;                /* liquidity: hb per slot */
+    uint8_t *pix;               /* the same, coloured: hb rows of w RGB pixels, ready to copy */
+    int16_t *best_row[2];       /* best bid / ask row per slot, -1 when not kept */
+    int64_t *slot_k;            /* which column each slot holds */
     int64_t k;                  /* the newest column */
-    struct dot *dots;           /* trades, merged per column and price */
+    struct dot *dots;
     size_t ndots, dots_cap;
     struct ladder book;         /* the book at `clock` */
     size_t cursor;              /* next tape event */
     int64_t clock;              /* newest ts applied, so "mostly ascending" never goes back */
-    double trade_avg;           /* for sizing dots */
+    double trade_avg;
 };
 
 int heat_init(struct heat *h, double tick);
 void heat_free(struct heat *h);
-int heat_resize(struct heat *h, int w, int h_);
-/* From scratch: replays tape[0..upto). Needed after zooming or panning. */
+int heat_resize(struct heat *h, int w, int rows);
+/* From scratch: replays tape[0..upto). After zooming, or when the price leaves what's kept. */
 void heat_rebuild(struct heat *h, const struct tape *t, size_t upto);
-/* Apply tape[cursor..upto) and draw the columns that changed. */
+/* Apply tape[cursor..upto). */
 void heat_advance(struct heat *h, const struct tape *t, size_t upto);
-/* Puts `price` in the middle. */
+/* Time moved on with no events: new columns get the book as it is. 1 if anything moved. */
+int heat_tick(struct heat *h, int64_t ts);
+/* Keep `price` in the middle of what's kept, view in the middle of that. Needs a rebuild. */
 void heat_center(struct heat *h, double price);
 double heat_mid(const struct heat *h);
+/* New colour scale if it's off by enough to see. 1 if it changed (everything got recoloured). */
+int heat_set_ref(struct heat *h, float ref);
+float heat_sample_ref(const struct heat *h);
