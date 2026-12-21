@@ -486,9 +486,8 @@ static void trim(void) {
 
 #define SW 64
 #define TILES 60                                /* at most: 128 columns each, more on a huge screen */
-enum { IMG_AXIS = 2, IMG_MID, IMG_GLIDE, IMG_GLIDE_AXIS, IMG_ACROSS, IMG_DOWN, IMG_TIP, IMG_CUR, IMG_CUR_TIME, IMG_CLOCK,
-       IMG_DOM,
-       IMG_TILE = 40, IMG_STRIP = 100, IMG_TIME = 1000 };
+enum { IMG_AXIS = 2, IMG_MID, IMG_GLIDE_AXIS, IMG_ACROSS, IMG_DOWN, IMG_TIP, IMG_CUR, IMG_CUR_TIME, IMG_CLOCK, IMG_DOM,
+       IMG_PIC = 20, IMG_TILE = 40, IMG_STRIP = 100, IMG_TIME = 1000 };
 /* This far down, images are under text that has a background: the window with the keys is text. */
 enum { Z_CHART = INT32_MIN / 2 - 10, Z_GLIDE, Z_MARKS, Z_CROSS, Z_MID, Z_CUR, Z_TIP,
        Z_TIME = -2, Z_CUR_TIME };       /* the time axis has a background: these are over it */
@@ -520,19 +519,27 @@ static struct cam cam_heat(void) {
     return (struct cam){ z.h.top - z.h.view * z.h.dp, z.h.dp, (double)(z.h.k + 1) * (double)z.h.dt, (double)z.h.dt };
 }
 
-/* Zooming glides: kitty stretches one picture, so a frame of it costs next to nothing, while
- * the camera moves to where the heatmap already is. Zooming in that's the old picture, zooming
- * out the new one: whichever has everything that shows on the way. It's only the heatmap: the
- * best bid/ask and the trades go on top at their real size, every frame. */
+/* Zooming glides: kitty stretches a picture, so a frame of it costs next to nothing, while the
+ * camera moves to where the heatmap already is. Every step on the way leaves a picture, and what
+ * shows is the sharpest one that has all of what the camera sees. It's only the heatmap: the best
+ * bid/ask and the trades go on top at their real size, every frame. */
 #define GLIDE (140 * MS)
+#define PICS 8
+
+struct pic {
+    int on, wide, tall;         /* does kitty have it, and its size: it can be more than the screen */
+    struct cam cam;             /* its top and the right edge of what was there: more columns after that */
+    struct marks marks;         /* for the time that's not in the heatmap any more */
+};
 
 static struct {
-    int on, fresh;              /* fresh: kitty doesn't have the picture yet */
+    int on, shown, last;        /* which picture shows, and which one is the newest */
     int64_t t0;
-    struct cam from, at, pic;   /* where it started, where it is, and what the picture shows */
-    struct marks was, is;       /* from before it: for the time that's not in the heatmap any more */
+    struct cam from, at;        /* where it started and where it is */
+    struct pic pic[PICS];
+    struct marks is;
     uint8_t *px, *axis, *tile;
-} glide;
+} glide = { .shown = -1 };
 
 static struct { double top, dp; int64_t dt; int view; struct cam cam; } seen;   /* the last frame drawn */
 
@@ -543,7 +550,14 @@ static void tiles_forget(void) {
         if (g.tile[j]) term_forget(&z.t, IMG_TILE + j), g.tile[j] = 0;
 }
 
+static void pics_forget(void) {
+    for (int i = 0; i < PICS; i++)
+        if (glide.pic[i].on) term_forget(&z.t, IMG_PIC + i), glide.pic[i].on = 0;
+    glide.shown = -1;
+}
+
 static void gfx_forget_all(void) {
+    pics_forget();
     for (int j = 0; j < g.strips; j++) term_forget(&z.t, IMG_STRIP + j);
     for (unsigned id = IMG_AXIS; id <= IMG_DOM; id++) term_forget(&z.t, id);
     for (int i = 0; i < TIMES; i++)
@@ -659,12 +673,56 @@ static void strips_draw(int what, const struct span *changed) {
     }
 }
 
-/* The picture a glide stretches: what the heatmap has on screen now, without anything on it. */
-static void glide_picture(void) {
-    paint(glide.px, z.h.w, &z.h, z.h.pix);
-    marks_take(&glide.was, &z.h);
-    glide.pic = cam_heat();
-    glide.fresh = 1;
+/* A picture for the glide: what the heatmap has on screen now, without anything on it. The market
+ * goes on while it's used, so the book as it is goes on to the right of it for 0.4 s. to: the row
+ * at the top is about to be this one. */
+static void glide_picture(double to) {
+    struct heat part = z.h, *h = &part;
+    int64_t pad = 400 * MS / h->dt + 2;
+    if (pad > h->w / 4) pad = h->w / 4;
+    int w = h->w + (int)pad, more = (int)fmax(fmin(lround(to) - h->view, h->h / 2), -h->h / 2);
+    if (h->view + more < 0) more = -h->view;
+    if (h->view + h->h + more > h->hb) more = h->hb - h->h - h->view;
+    if (more < 0) h->view += more;
+    h->h += abs(more);
+    paint(glide.px, w, h, h->pix);
+    for (int y = 0; y < h->h; y++) {
+        uint8_t *p = glide.px + ((size_t)y * w + h->w) * 3;
+        for (int x = 0; x < pad; x++) memcpy(p + x * 3, p - 3, 3);
+    }
+    glide.last = (glide.last + 1) % PICS;
+    if (glide.last == glide.shown) glide.last = (glide.last + 1) % PICS;
+    struct pic *p = &glide.pic[glide.last];
+    marks_take(&p->marks, h);
+    p->cam = cam_heat();
+    p->cam.top = h->top - h->view * h->dp;
+    p->wide = w, p->tall = h->h;
+    p->on = 1;
+    term_image(&z.t, IMG_PIC + glide.last, glide.px, (size_t)w * 3, w, h->h, 0, 0, 0);
+}
+
+/* The part of a picture the camera sees, in its pixels. */
+struct view { double l, r, u, d; };
+static struct view view_of(const struct pic *p, const struct cam *c) {
+    double r = z.h.w - (p->cam.right - c->right) / p->cam.dt, u = (p->cam.top - c->top) / p->cam.dp;
+    return (struct view){ r - z.h.w * c->dt / p->cam.dt, r, u, u + z.h.h * c->dp / p->cam.dp };
+}
+
+/* The sharpest picture with all of that in it, a pixel or two aside. If there's none: the one
+ * that misses the least. */
+static int pic_for(const struct cam *c) {
+    int best = -1;
+    double least = INFINITY;
+    for (int i = 0; i < PICS; i++) {
+        const struct pic *p = &glide.pic[i];
+        if (!p->on) continue;
+        struct view v = view_of(p, c);
+        double sx = p->cam.dt / c->dt, sy = p->cam.dp / c->dp;      /* how far it's stretched */
+        double miss = fmax(fmax(-v.l, v.r - p->wide) * sx, fmax(-v.u, v.d - p->tall) * sy);
+        double score = miss > 1.5 ? 1e6 + miss : sx * sy;
+        if (score < least) least = score, best = i;
+    }
+    return best;
 }
 
 /* The heatmap has to be redrawn. If that's a zoom, glide there. */
@@ -672,25 +730,27 @@ static void rebuild(void) {
     struct heat *h = &z.h;
     int zoomed = g.strips && glide.px && (h->dt != seen.dt || h->dp != seen.dp);
     if (z.live && !z.by_hand && !glide.on) zoomed = 0;      /* price outgrew the screen: no time for that */
-    struct cam from = glide.on ? glide.at : seen.cam, pic = glide.on ? glide.pic : seen.cam;
-    int old = (double)h->dt <= pic.dt && h->dp <= pic.dp;
-    if (zoomed && old && !glide.on) {           /* it's still there, the numbers it was drawn with aren't */
+    struct cam from = glide.on ? glide.at : seen.cam;
+    int in = (double)h->dt < seen.cam.dt || h->dp < seen.cam.dp;
+    if (zoomed && in && !glide.on) {            /* it's still there, the numbers it was drawn with aren't */
         double top = h->top, dp = h->dp;
         int64_t dt = h->dt;
         int view = h->view;
         h->top = seen.top, h->dp = seen.dp, h->dt = seen.dt, h->view = seen.view;
-        glide_picture();
+        glide_picture(h->view);
         h->top = top, h->dp = dp, h->dt = dt, h->view = view;
     }
     heat_rebuild(h, &z.tape, z.upto, z.end);
     z.rebuild = 0;
     z.dirty = 1;
     if (!zoomed) return;
+    if (z.fit) fit(0);                          /* there's more time or less on screen: go right to where that fits */
+    if (z.rebuild) heat_rebuild(h, &z.tape, z.upto, z.end), z.rebuild = 0;
     struct cam to = cam_heat();                 /* somewhere else entirely (f, from the past): just go */
     glide.on = fabs(to.right - from.right) < h->w * fmax(to.dt, from.dt) / 2 &&
                fabs(to.top - from.top) < h->h * fmax(to.dp, from.dp) / 2;
     if (!glide.on) return;
-    if (!old) glide_picture();
+    glide_picture(z.vt);
     glide.from = glide.at = from;
     glide.t0 = now(CLOCK_MONOTONIC);
 }
@@ -864,21 +924,22 @@ static int tile_w(int w) { return w > 128 * TILES ? (w + TILES - 1) / TILES : 12
 static void glide_draw(void) {
     struct heat *h = &z.h;
     struct term *t = &z.t;
-    struct cam c = glide.at, p = glide.pic;
-    if (glide.fresh) term_image(t, IMG_GLIDE, glide.px, (size_t)h->w * 3, h->w, h->h, 0, 0, 0);
-    glide.fresh = 0;
-    double r = h->w - (p.right - c.right) / p.dt, l = r - h->w * c.dt / p.dt;
-    double u = (p.top - c.top) / p.dp, d = u + h->h * c.dp / p.dp;
-    int x0 = l > 0 ? (int)lround(l) : 0, x1 = r < h->w ? (int)lround(r) : h->w;
-    int y0 = u > 0 ? (int)lround(u) : 0, y1 = d < h->h ? (int)lround(d) : h->h;
+    struct cam c = glide.at;
+    int use = pic_for(&c);
+    const struct pic *p = &glide.pic[use];      /* there's always one: a glide starts with it */
+    struct view v = view_of(p, &c);
+    int x0 = v.l > 0 ? (int)lround(v.l) : 0, x1 = v.r < p->wide ? (int)lround(v.r) : p->wide;
+    int y0 = v.u > 0 ? (int)lround(v.u) : 0, y1 = v.d < p->tall ? (int)lround(v.d) : p->tall;
     if (x1 > x0 && y1 > y0)
-        term_stretch(t, IMG_GLIDE, 1, 1, 1, g.img_cols, h->h / t->cell_h, x0, y0, x1 - x0, y1 - y0, Z_GLIDE);
+        term_stretch(t, IMG_PIC + use, 1, 1, 1, g.img_cols, h->h / t->cell_h, x0, y0, x1 - x0, y1 - y0, Z_GLIDE);
+    if (glide.shown >= 0 && glide.shown != use) term_unplace(t, IMG_PIC + glide.shown, 1);
+    glide.shown = use;
     marks_take(&glide.is, h);
     int tw = tile_w(h->w);
     for (int j = 0; j * tw < h->w; j++) {       /* each only as tall as what's in it */
         int n = h->w - j * tw < tw ? h->w - j * tw : tw, lo = h->h, hi = -1;
         size_t row = (size_t)n * 4;
-        marks_draw(&glide.was, &glide.is, &c, h->w, h->h, j * tw, n, glide.tile, &lo, &hi);
+        marks_draw(&p->marks, &glide.is, &c, h->w, h->h, j * tw, n, glide.tile, &lo, &hi);
         marks_draw(&glide.is, NULL, &c, h->w, h->h, j * tw, n, glide.tile, &lo, &hi);
         if (hi < lo) {
             if (g.tile[j]) term_forget(t, IMG_TILE + j);
@@ -905,7 +966,7 @@ static void gfx_draw(int what, const struct span *changed) {
     if (what >= 0) strips_draw(what, changed);
     if (glide.on) glide_draw();
     else if (g.gliding) {
-        term_forget(t, IMG_GLIDE), term_forget(t, IMG_GLIDE_AXIS), tiles_forget();
+        pics_forget(), term_forget(t, IMG_GLIDE_AXIS), tiles_forget();
         g.gliding = 0;
     }
     struct cam c = cam();
@@ -1247,7 +1308,7 @@ static void layout(void) {
         g.dom_has = realloc(g.dom_has, (size_t)z.h.hb * sizeof *g.dom_has);
         g.axis = realloc(g.axis, (size_t)g.ax_w * z.h.hb * 3);
         g.box = realloc(g.box, (size_t)g.ax_w * box_height(z.font) * 3);
-        glide.px = realloc(glide.px, (size_t)z.h.w * z.h.h * 3);
+        glide.px = realloc(glide.px, (size_t)(z.h.w + z.h.w / 4) * (z.h.h + z.h.h / 2) * 3);
         glide.axis = realloc(glide.axis, (size_t)g.side_w * z.h.h * 3);
         free(glide.tile);
         glide.tile = calloc((size_t)tile_w(z.h.w) * z.h.h, 4);
