@@ -117,16 +117,16 @@ static int64_t ladder_set(struct ladder *l, int side, double price, float size) 
 
 /* ---- colour: black, deep blue, blue, cyan, yellow, white, quiet to busy */
 
-/* By liquidity over the reference, 0 to 1 in 4096 steps. The square root is in the table:
- * it lifts thin levels out of the black. */
+/* By liquidity over the reference, 0 to 1 in 4096 steps. The contrast is in the table: a power of
+ * 1/2, the square root, lifts thin levels out of the black. A higher one leaves them there. */
 #define SHADES 4096
 static uint8_t lut[SHADES][3];
 
-static void make_lut(void) {
+static void make_lut(float power) {
     static const float stop[][4] = { { 0, 0, 0, 0 },        { .15f, 8, 16, 60 },    { .35f, 10, 70, 150 },
                                      { .55f, 0, 170, 190 }, { .78f, 235, 210, 60 }, { 1, 255, 255, 240 } };
     for (int i = 0; i < SHADES; i++) {
-        float x = (int)(sqrtf(i / (float)(SHADES - 1)) * 255) / 255.f;
+        float x = (int)(powf(i / (float)(SHADES - 1), power) * 255) / 255.f;
         int s = 0;
         while (x > stop[s + 1][0]) s++;
         float f = (x - stop[s][0]) / (stop[s + 1][0] - stop[s][0]);
@@ -217,7 +217,7 @@ static void color_all(struct heat *h) { on_cores(h, color_span); }
 /* ---- the heatmap */
 
 int heat_init(struct heat *h, double tick) {
-    if (!lut[SHADES - 1][0]) make_lut();
+    if (!lut[SHADES - 1][0]) make_lut(.5f);
     memset(h, 0, sizeof *h);
     h->book.tick = tick > 0 ? tick : 0.01;
     h->dt = 100000000;               /* 100 ms a column, Binance's pace */
@@ -869,6 +869,12 @@ int heat_set_ref(struct heat *h, float ref) {
     color_all(h);
     h->all_dirty = 1;
     return 1;
+}
+
+void heat_contrast(struct heat *h, int steps) {
+    make_lut(.5f * powf(1.25f, (float)steps));
+    color_all(h);
+    h->all_dirty = 1;
 }
 
 /* ---- what's drawn: the heatmap, best bid and ask, trades on top. Done a column at a time,

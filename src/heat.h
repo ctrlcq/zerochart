@@ -134,6 +134,8 @@ const struct dot *heat_dot_at(const struct heat *h, int64_t k, int row);
 /* New colour scale if it's off by enough to see. 1 if it changed (everything got recoloured). */
 int heat_set_ref(struct heat *h, float ref);
 float heat_sample_ref(const struct heat *h);
+/* Steps from the usual contrast: up, and only a lot of liquidity stands out. Down, thin levels do too. */
+void heat_contrast(struct heat *h, int steps);
 /* Bring comp up to date. 0: nothing changed, 1: the columns in `what` did, 2: all of it did. */
 int heat_compose(struct heat *h, struct span what[2]);
 
