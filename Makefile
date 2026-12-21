@@ -42,7 +42,15 @@ tests/heatcheck: tests/heatcheck.c src/heat.c src/zq.c src/book.c $(HDR)
 tests/zqplay: tests/zqplay.c $(LIB) $(HDR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(LDFLAGS) -o $@ tests/zqplay.c $(LIB) $(LIBS)
 
-tests/bench: tests/bench.c $(LIB) $(HDR)
+# zqd against a fake Binance that breaks in every way it can.
+FAKE = -DREST_HOST='"localhost"' -DWS_HOST='"localhost"' -DHTTPS_PORT='getenv("FAKE_PORT")'
+tests/zqd-fake: src/zqd.c $(LIB) $(HDR)
+	$(CC) $(CPPFLAGS) $(FAKE) $(DEBUG) $(WARN) $(LDFLAGS) -o $@ src/zqd.c $(LIB) $(LIBS)
+
+faults: tests/zqd-fake tests/zqcheck
+	python3 tests/faults.py
+
+tests/bench:tests/bench.c $(LIB) $(HDR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(LDFLAGS) -o $@ tests/bench.c $(LIB) $(LIBS)
 
 test: tests/unit tests/zqcheck
@@ -56,6 +64,6 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/zqd $(DESTDIR)$(PREFIX)/bin/zc
 
 clean:
-	rm -rf zqd zqd-debug zc zc-debug tests/zqtail tests/unit tests/zqcheck tests/heatcheck tests/zqplay tests/bench tests/out
+	rm -rf zqd zqd-debug zc zc-debug tests/zqtail tests/unit tests/zqcheck tests/heatcheck tests/zqplay tests/zqd-fake tests/bench tests/out
 
-.PHONY: all test install uninstall clean
+.PHONY: all test faults install uninstall clean

@@ -7,6 +7,7 @@
 /tests/zqcheck
 /tests/heatcheck
 /tests/zqplay
+/tests/zqd-fake
 /tests/bench
 /tests/out/
 *.zq

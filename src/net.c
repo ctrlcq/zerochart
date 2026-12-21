@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "net.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -15,10 +16,13 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#define PATIENCE 3      /* s without an answer while connecting or in a GET: nobody's there */
+
 static SSL_CTX *ctx;
 
 static int tls_init(void) {
     if (ctx) return 0;
+    setenv("RES_OPTIONS", "timeout:2 attempts:1", 0);   /* looking up a name with dead DNS: 5 s, not 28 */
     ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) return -1;
     SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
@@ -33,10 +37,16 @@ int conn_open(struct conn *c, const char *host, const char *port) {
 
     struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM }, *res, *ai;
     if (getaddrinfo(host, port, &hints, &res)) return -1;
+    int silent = -1;            /* no answer from one IPv4 address: the others won't either. Same for IPv6 */
     for (ai = res; ai; ai = ai->ai_next) {
-        c->fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (ai->ai_family == silent) continue;
+        c->fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
         if (c->fd < 0) continue;
+        struct timeval most = { .tv_sec = PATIENCE };
+        setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &most, sizeof most);     /* connect too */
+        setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &most, sizeof most);
         if (!connect(c->fd, ai->ai_addr, ai->ai_addrlen)) break;
+        if (errno == EINPROGRESS) silent = ai->ai_family;
         close(c->fd);
         c->fd = -1;
     }
@@ -75,11 +85,7 @@ void conn_close(struct conn *c) {
 static int send_all(struct conn *c, const void *p, size_t n) {
     while (n) {
         int w = SSL_write(c->ssl, p, (int)n);
-        if (w <= 0) {
-            int e = SSL_get_error(c->ssl, w);       /* only tiny pongs on a non-blocking socket: just retry */
-            if (e == SSL_ERROR_WANT_WRITE || e == SSL_ERROR_WANT_READ) continue;
-            return -1;
-        }
+        if (w <= 0) return -1;      /* also when it doesn't fit: it's all tiny, so nobody's been reading */
         p = (const char *)p + w;
         n -= w;
     }
@@ -125,7 +131,7 @@ static ssize_t read_headers(struct conn *c) {
 
 char *https_get(const char *host, const char *path, size_t *out_len) {
     struct conn c;
-    if (conn_open(&c, host, "443")) return NULL;
+    if (conn_open(&c, host, HTTPS_PORT)) return NULL;
     char req[1024];
     int n = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: zqd\r\nConnection: close\r\n\r\n",
                      path, host);
@@ -225,6 +231,8 @@ static int ws_send(struct conn *c, int opcode, const void *data, size_t n) {
     for (size_t i = 0; i < n; i++) f[6 + i] = ((const uint8_t *)data)[i] ^ mask[i & 3];
     return send_all(c, f, 6 + n);
 }
+
+int ws_ping(struct conn *c) { return ws_send(c, 9, NULL, 0); }
 
 void conn_nonblock(struct conn *c) { fcntl(c->fd, F_SETFL, fcntl(c->fd, F_GETFL) | O_NONBLOCK); }
 

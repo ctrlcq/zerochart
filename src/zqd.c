@@ -213,8 +213,8 @@ static struct {
     struct binance b;
     struct server srv;
     struct past past;
-    int epfd, connected, backoff, check_every, checking;
-    int64_t reconnect_at, last_check, last_flush, last_report, blocked_until;
+    int epfd, connected, backoff, pinged, check_every, checking;
+    int64_t reconnect_at, live_at, heard_at, last_check, last_flush, last_report, blocked_until;
     struct rest_book rb;
     char symbol[32], name[48];
     struct zq_event *snap;
@@ -232,25 +232,43 @@ static size_t snapshot(void *ctx, const struct zq_event **ev) {
     return n;
 }
 
-static void feed_connect(int64_t t) {
+/* The next try: right away if it went well for a while, else later every time. Binance bans you for
+ * too many. */
+static void feed_retry(const char *why) {
+    int64_t t = now(CLOCK_MONOTONIC);
+    if (z.live_at && t - z.live_at > 10 * SEC) z.backoff = 0;
+    z.live_at = 0;
+    z.reconnect_at = t + z.backoff * SEC;
+    if (!stop) fprintf(stderr, z.backoff ? "zqd: %s, trying again in %d s\n" : "zqd: %s, reconnecting\n", why, z.backoff);
+    z.backoff = !z.backoff ? 1 : z.backoff < 16 ? z.backoff * 2 : 30;
+}
+
+static void feed_connect(void) {
     if (binance_open(&z.b, z.symbol)) {
-        fprintf(stderr, "zqd: can't connect, trying again in %d s\n", z.backoff);
-        z.reconnect_at = t + z.backoff * SEC;
-        if (z.backoff < 60) z.backoff *= 2;
+        feed_retry("can't connect");
         return;
     }
     conn_nonblock(&z.b.ws);
     struct epoll_event e = { .events = EPOLLIN, .data.ptr = &feed_tag };
     epoll_ctl(z.epfd, EPOLL_CTL_ADD, z.b.ws.fd, &e);
     z.connected = 1;
+    z.pinged = 0;
+    z.heard_at = now(CLOCK_MONOTONIC);
     fprintf(stderr, "zqd: connected, streaming %s\n", z.symbol);
 }
 
-static void feed_lost(void) {
+static void feed_lost(const char *why) {
     binance_close(&z.b);            /* closing the socket also takes it out of epoll */
     z.connected = 0;
-    z.reconnect_at = now(CLOCK_MONOTONIC);
-    if (!stop) fprintf(stderr, "zqd: disconnected, reconnecting\n");
+    feed_retry(why);
+}
+
+/* A dead network says nothing, and neither does a quiet market. Only one of them answers a ping. */
+static void feed_check(int64_t t) {
+    if (!z.connected || t - z.heard_at < 5 * SEC) return;
+    if (t - z.heard_at > 10 * SEC) feed_lost("Binance went silent");
+    else if (!z.pinged && ws_ping(&z.b.ws)) feed_lost("disconnected");
+    z.pinged = 1;
 }
 
 /* Reading history starts at a full book, so it gets a new one every few minutes. */
@@ -265,7 +283,7 @@ static int keep_past(void) {
 static void on_message(const char *m, size_t n) {
     int64_t t0 = now(CLOCK_MONOTONIC), recv = now(CLOCK_REALTIME);
     int was_live = z.b.state == LIVE;           /* otherwise it waited on the REST snapshot */
-    if (binance_handle(&z.b, m, n)) { feed_lost(); return; }
+    if (binance_handle(&z.b, m, n)) { feed_lost("couldn't get the book"); return; }
     int64_t t1 = now(CLOCK_MONOTONIC);
     serve_events(&z.srv, z.b.ev, z.b.nev, recv);    /* clients first, the disk can wait */
     int64_t t2 = now(CLOCK_MONOTONIC);
@@ -275,7 +293,6 @@ static void on_message(const char *m, size_t n) {
         return;
     }
 
-    z.backoff = 1;
     z.msgs++;
     z.events += z.b.nev;
     int timed = was_live && z.b.state == LIVE;
@@ -283,6 +300,7 @@ static void on_message(const char *m, size_t n) {
     if (z.b.kind == MSG_TRADE) hist_add(&z.trade_h, t1 - t0);
     if (timed && z.b.nev && serve_subscribers(&z.srv)) hist_add(&z.relay_h, t2 - t0);
     if (!was_live) z.blocked_until = recv;
+    if (!z.live_at && z.b.state == LIVE) z.live_at = t2;
     /* in 0.1 ms. Skips what queued up while we were busy downloading a book */
     if (z.b.kind == MSG_TRADE && z.b.exch_ts > z.blocked_until) hist_add(&z.net_h, (recv - z.b.exch_ts) / 10000);
 
@@ -312,10 +330,12 @@ static void on_feed(void) {
         const char *m;
         size_t n;
         int r = ws_read(&z.b.ws, &m, &n);
-        if (r == 1) return;
-        if (r < 0) { feed_lost(); return; }
+        if (r == 1) break;
+        if (r < 0) { feed_lost("disconnected"); return; }
         on_message(m, n);
     }
+    z.heard_at = now(CLOCK_MONOTONIC);
+    z.pinged = 0;
 }
 
 static void report(int64_t t) {
@@ -383,6 +403,7 @@ int main(int argc, char **argv) {
     struct sigaction sa = { .sa_handler = on_signal, .sa_flags = SA_RESETHAND };
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);       /* OpenSSL writing to a dead connection */
     if (run_for) {
         sigaction(SIGALRM, &sa, NULL);
         alarm(run_for);
@@ -410,11 +431,10 @@ int main(int argc, char **argv) {
     }
     fprintf(stderr, "zqd: serving %s on %s port %s\n", z.name, addr, port);
 
-    z.backoff = 1;
     z.last_report = z.last_check = z.last_flush = now(CLOCK_MONOTONIC);
     while (!stop) {
         int64_t t = now(CLOCK_MONOTONIC);
-        if (!z.connected && t >= z.reconnect_at) feed_connect(t);
+        if (!z.connected && t >= z.reconnect_at) feed_connect();
         serve_tick(&z.srv, t);
         report(t);
 
@@ -422,6 +442,7 @@ int main(int argc, char **argv) {
         int n = epoll_wait(z.epfd, evs, 64, spin ? 0 : 100);
         for (int i = 0; i < n; i++)             /* the market first, history can wait */
             if (evs[i].data.ptr == &feed_tag) on_feed();
+        feed_check(t);                          /* after reading: we could've been the ones asleep */
         for (int i = 0; i < n && !stop; i++)
             if (evs[i].data.ptr != &feed_tag) serve_ready(&z.srv, evs[i].data.ptr, evs[i].events);
         serve_reap(&z.srv);

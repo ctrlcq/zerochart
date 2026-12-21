@@ -7,8 +7,10 @@
 #include <string.h>
 #include <time.h>
 
+#ifndef REST_HOST               /* tests/faults.py has a Binance of its own */
 #define REST_HOST "data-api.binance.vision"
 #define WS_HOST "data-stream.binance.vision"
+#endif
 
 /* Exact powers of ten: m / P10[k] rounds the same as strtod when m < 2^53 and k <= 22. */
 static const double P10[23] = { 1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
@@ -130,7 +132,7 @@ static int load_snapshot(struct binance *b, uint64_t first_U) {
     for (int tries = 0; tries < 10; tries++) {
         struct rest_book rb;
         if (tries) nanosleep(&(struct timespec){ 0, 300000000 }, NULL);
-        if (binance_rest_book(b->symbol, &rb)) continue;
+        if (binance_rest_book(b->symbol, &rb)) return -1;       /* asking on and on gets us banned */
         if (rb.last_id < first_U || !rb.n[ZQ_BID] || !rb.n[ZQ_ASK]) {
             rest_book_free(&rb);
             continue;
@@ -232,7 +234,7 @@ int binance_open(struct binance *b, const char *symbol) {
     book_clear(&b->book);
     char path[160];
     snprintf(path, sizeof path, "/stream?streams=%s@depth@100ms/%s@trade", b->stream, b->stream);
-    return ws_open(&b->ws, WS_HOST, "443", path);
+    return ws_open(&b->ws, WS_HOST, HTTPS_PORT, path);
 }
 
 void binance_close(struct binance *b) {
