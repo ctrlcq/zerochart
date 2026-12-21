@@ -127,7 +127,7 @@ int main(int argc, char **argv) {
             seen += small && !all;
             /* the newest column against the book: a band has everything from its price up to the next */
             double full = 0, top = a.top / 0.01;
-            for (int q = 0; q < a.nb; q++) {
+            for (int q = 0; q < a.nb && !a.stale; q++) {        /* just went back: it's not that column's book */
                 int64_t from = llround(top) - (q + 1) * a.band - a.book.base;
                 for (int64_t l = from < 0 ? 0 : from; l < from + a.band && l < a.book.n; l++)
                     full += a.book.size[0][l] + a.book.size[1][l];
@@ -137,7 +137,9 @@ int main(int argc, char **argv) {
             }
             heat_rebuild(&b, &t, t.n, end);
             heat_compose(&b, what);
-            if (heat_set_ref(&a, b.ref)) {      /* a rebuild picks its colour scale: zc does that each second */
+            if (a.ref != b.ref) {               /* a rebuild picks its colour scale, unless it's nearly the same */
+                a.ref = b.ref * 2;
+                heat_set_ref(&a, b.ref);
                 heat_compose(&a, what);
                 memcpy(m, a.comp, n);
             }
@@ -177,9 +179,9 @@ int main(int argc, char **argv) {
                             if (a.k - k > c1) c1 = a.k - k;
                         }
                     printf("dt %lld ms, jump %d (by %lld): %zu bytes differ, %lld..%lld columns from the right, "
-                           "%zu vs %zu dots\n",
+                           "%zu vs %zu dots, full colour at %g vs %g\n",
                            (long long)(dt / 1000000), i, (long long)(end - prev), diff, (long long)c0,
-                           (long long)c1, a.ndots, b.ndots);
+                           (long long)c1, a.ndots, b.ndots, a.ref, b.ref);
                 }
                 bad++;
             }

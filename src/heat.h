@@ -25,21 +25,32 @@ struct ladder {
     int64_t lo, hi;             /* every level ever set is in here, so clearing is short */
 };
 
-/* Trades at one price in one column. The scale is the average trade when it started, so it
- * never changes size afterwards. */
-struct dot { int64_t col; double price; float buy, sell, scale; };
+/* A trade off the tape, and how much was trading around then. */
+struct trade {
+    int64_t ts;
+    int32_t tick;
+    uint32_t at;                /* which event it was, counted from the first one ever */
+    float size;                 /* below 0: sold */
+    float avg, vol, secs;       /* the average trade, and volume over time: mostly the last 10 minutes */
+};
+
+/* Trades that would cover each other, as one bubble in the middle of them. The grid that decides
+ * is about as fine as a bubble is big, so there are never many more than you can see. The scale
+ * is what was normal when it started: a finished one never changes size. */
+struct dot {
+    int64_t col, cell, level;   /* where it's drawn, and its place in the grid: time, price */
+    double price, off;          /* the average of its trades. off: ns from the start of the cell */
+    float buy, sell, scale;
+};
 
 /* The book every CHECKPOINT events, so going back in time replays a little, not everything. */
 #define CHECKPOINT 32768
 struct checkpoint {
     size_t cursor;
     int64_t clock;
-    double trade_avg;
     size_t n[2];
     int32_t *at[2];             /* nonzero levels: slot and size, by side */
     float *size[2];
-    struct dot *dots;           /* the column it's in the middle of: trades still add to these */
-    size_t ndots;
 };
 
 /* Columns lo..hi, none when lo > hi. */
@@ -77,15 +88,21 @@ struct heat {
     int nchanged;
     int bulk;                   /* rebuilding: colour it all at the end, once */
     int64_t k;                  /* the newest column */
-    int64_t keep_lo, keep_hi;   /* going back: columns already right, not redrawn */
-    struct dot *dots;
-    size_t ndots, dots_cap;
+    struct trade *tr;           /* every trade on the tape: tr[tr0..ntr) */
+    size_t tr0, ntr, tr_cap, looked;            /* looked: how many events were searched for them */
+    uint32_t dropped;           /* events the tape lost off its start, ever */
+    struct dot *dots;           /* bubbles, by cell */
+    size_t ndots, dots_cap, dot_lo, dot_hi;     /* made of the trades dot_lo..dot_hi-1, from tr0 */
+    int cell_w;                 /* the grid: columns, and ticks */
+    int64_t cell_t;
     struct ladder book;         /* the book at `clock` */
     size_t cursor;              /* next tape event */
     int64_t clock;              /* newest ts applied, so "mostly ascending" never goes back */
-    double trade_avg;
+    int stale;                  /* went back: that's before the newest column */
     struct checkpoint *cp;
     size_t ncp, cp_cap;
+    struct heat *helper;        /* rebuilding on more cores: each with its own book */
+    int helping;
 };
 
 int heat_init(struct heat *h, double tick);
@@ -129,7 +146,8 @@ struct marks {
     int w;
     int64_t k, dt;              /* the newest column, ns per column */
     float dot;
-    double *best[2];            /* w columns, oldest first */
+    int cell_w;
+    double *best[2];           /* w columns, oldest first */
     struct dot *dots;
     size_t n, cap;
 };

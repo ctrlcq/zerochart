@@ -40,25 +40,39 @@ void tape_trim(struct tape *t, size_t n) {
 
 static int64_t tick_of(const struct ladder *l, double price) { return llround(price / l->tick); }
 
-/* Placed on the first price seen: ±25% around it, deeper levels don't show anyway. */
-static int ladder_place(struct ladder *l, double price) {
-    int64_t n = (int64_t)(0.5 * price / l->tick);
-    if (n < 4096) n = 4096;
-    if (n > 1 << 22) n = 1 << 22;
+static void ladder_free(struct ladder *l) {
+    for (int s = 0; s < 2; s++) free(l->size[s]), free(l->has[s]);
+}
+
+/* An empty one. -1: out of memory */
+static int ladder_make(struct ladder *l, double tick, int64_t base, int64_t n) {
+    ladder_free(l);
+    *l = (struct ladder){ .tick = tick };
     for (int s = 0; s < 2; s++) {
-        free(l->size[s]);
-        free(l->has[s]);
         l->size[s] = calloc((size_t)n, sizeof(float));
         l->has[s] = calloc((size_t)n / 64 + 1, 8);
         if (!l->size[s] || !l->has[s]) return -1;
     }
     l->n = n;
-    l->base = tick_of(l, price) - n / 2;
+    l->base = base;
     l->best[0] = -1;
     l->best[1] = n;
     l->lo = n;
     l->hi = -1;
     return 0;
+}
+
+/* Placed on the first price seen: ±25% around it, deeper levels don't show anyway. */
+static int ladder_place(struct ladder *l, double price) {
+    int64_t n = (int64_t)(0.5 * price / l->tick);
+    if (n < 4096) n = 4096;
+    if (n > 1 << 22) n = 1 << 22;
+    return ladder_make(l, l->tick, tick_of(l, price) - n / 2, n);
+}
+
+/* The same slots as another. */
+static int ladder_like(struct ladder *l, const struct ladder *o) {
+    return l->n == o->n && l->base == o->base ? 0 : ladder_make(l, o->tick, o->base, o->n);
 }
 
 static void ladder_clear(struct ladder *l) {
@@ -212,11 +226,11 @@ int heat_init(struct heat *h, double tick) {
     h->ref = 1;
     h->dot = 4;
     h->dirty[0] = h->dirty[1] = NOTHING;
-    h->keep_lo = 1;
-    h->keep_hi = 0;
     h->prev = -1;
     return 0;
 }
+
+#define HELPERS 5               /* threads for a rebuild, besides this one */
 
 static void free_view(struct heat *h) {
     free(h->cell);
@@ -226,17 +240,25 @@ static void free_view(struct heat *h) {
     free(h->slot_k);
     free(h->changed);
     free(h->is_changed);
+    for (struct heat *w = h->helper; w && w < h->helper + HELPERS; w++) {
+        free(w->changed);
+        free(w->is_changed);
+        w->changed = NULL;
+        w->is_changed = NULL;
+    }
 }
 
 static void free_checkpoint(struct checkpoint *c) {
     for (int s = 0; s < 2; s++) free(c->at[s]), free(c->size[s]);
-    free(c->dots);
 }
 
 void heat_free(struct heat *h) {
     free_view(h);
     free(h->dots);
-    for (int s = 0; s < 2; s++) free(h->book.size[s]), free(h->book.has[s]);
+    free(h->tr);
+    ladder_free(&h->book);
+    for (struct heat *w = h->helper; w && w < h->helper + HELPERS; w++) ladder_free(&w->book);
+    free(h->helper);
     for (size_t i = 0; i < h->ncp; i++) free_checkpoint(&h->cp[i]);
     free(h->cp);
 }
@@ -384,50 +406,153 @@ static void raster(struct heat *h, int64_t k) {
     h->prev = slot;             /* the next column starts from this one */
 }
 
-/* The columns before k are done: they get the book as it is. Columns before `from` would
- * scroll off before anyone sees them, and the ones in keep_lo..keep_hi are right already. */
+/* The columns before k are done: they get the book as it is. The ones before `from` don't need
+ * it: they're drawn already, or scroll off before anyone sees them. */
 static void advance_to(struct heat *h, int64_t k, int64_t from) {
-    if (k <= h->k) return;
-    if (k - h->k > h->w) h->k = k - h->w;
-    for (; h->k < k; h->k++)
-        if (h->k >= from && !(h->k >= h->keep_lo && h->k <= h->keep_hi && h->slot_k[h->k % h->w] == h->k))
-            raster(h, h->k);
+    if (h->k < from) h->k = k < from ? k : from;
+    for (; h->k < k; h->k++) raster(h, h->k);
 }
 
-/* Room for one more. 0: out of memory. */
-static int dot_room(struct heat *h) {
-    if (h->ndots < h->dots_cap) return 1;
-    size_t keep = 0;                            /* first drop what scrolled off */
-    for (size_t i = 0; i < h->ndots; i++)
-        if (h->dots[i].col > h->k - h->w - reach(h)) h->dots[keep++] = h->dots[i];
-    h->ndots = keep;
-    if (h->ndots > h->dots_cap / 2 || !h->dots_cap) {
-        size_t cap = h->dots_cap ? h->dots_cap * 2 : 4096;
-        struct dot *n = realloc(h->dots, cap * sizeof *n);
-        if (!n) return h->ndots < h->dots_cap;
-        h->dots = n;
-        h->dots_cap = cap;
-    }
-    return 1;
+/* ---- trades */
+
+#define GRID 2                  /* times h->dot: trades closer than that are one bubble */
+/* A small bubble is 1/100 of what usually trades in the time it covers. Zoomed in that can be less
+ * than a trade: then it's 1/4 of the average one. */
+#define USUAL .01f
+#define SMALL .25f
+#define MEMORY 600.f            /* seconds that "usually" looks back */
+
+static void set_grid(struct heat *h) {
+    double ticks = h->dot * GRID * h->dp / h->book.tick;
+    h->cell_w = h->dot * GRID > 1 ? (int)lroundf(h->dot * GRID) : 1;
+    h->cell_t = ticks > 1 ? llround(ticks) : 1;
 }
 
-static void add_dot(struct heat *h, int64_t col, const struct zq_event *e) {
-    float buy = zq_side(e) == ZQ_BID ? (float)e->size : 0, sell = (float)e->size - buy;
-    int drawn = col >= h->keep_lo && col <= h->keep_hi;     /* going back over it: it's on screen already */
-    for (size_t i = h->ndots; i-- && h->dots[i].col == col;)
-        if (h->dots[i].price == e->price) {
-            h->dots[i].buy += buy;
-            h->dots[i].sell += sell;
-            int r = (int)ceilf(dot_radius(h->dot, &h->dots[i]) + 1);
-            if (!drawn) mark(h, col - r, col + r);
-            return;
+/* The trades in what's new on the tape. */
+static void find_trades(struct heat *h, const struct tape *t, size_t n) {
+    for (; h->looked < n; h->looked++) {
+        const struct zq_event *e = &t->ev[h->looked];
+        float size = (float)e->size, d = 0;
+        if (zq_action(e) != ZQ_T || !(size > 0)) continue;
+        if (h->ntr == h->tr_cap && h->tr0 > h->ntr / 2) {   /* room at the start: the tape lost those */
+            h->ntr -= h->tr0;
+            memmove(h->tr, h->tr + h->tr0, h->ntr * sizeof *h->tr);
+            h->tr0 = 0;
+        } else if (h->ntr == h->tr_cap) {
+            size_t cap = h->tr_cap ? h->tr_cap * 2 : 65536;
+            struct trade *tr = realloc(h->tr, cap * sizeof *tr);
+            if (!tr) return;
+            h->tr = tr;
+            h->tr_cap = cap;
         }
-    if (!dot_room(h)) return;
-    float scale = (float)(h->trade_avg > 0 ? h->trade_avg : e->size);
-    h->dots[h->ndots] = (struct dot){ col, e->price, buy, sell, scale };
-    int r = (int)ceilf(dot_radius(h->dot, &h->dots[h->ndots++]) + 1);
-    if (!drawn) mark(h, col - r, col + r);
-    h->trade_avg += (e->size - h->trade_avg) * 0.01;
+        struct trade was = h->ntr > h->tr0 ? h->tr[h->ntr - 1] : (struct trade){ .ts = e->ts, .avg = size };
+        int64_t ts = e->ts > was.ts ? e->ts : was.ts;       /* mostly ascending: here always */
+        if (ts > was.ts) {
+            d = (float)(ts - was.ts) / 1e9f;
+            if (d > 10) d = 10;                 /* longer than that is a hole, not a quiet market */
+            float left = expf(-d / MEMORY);
+            was.vol *= left;
+            was.secs *= left;
+        }
+        h->tr[h->ntr++] = (struct trade){ ts, (int32_t)llround(e->price / h->book.tick), (uint32_t)h->looked + h->dropped,
+                                          zq_side(e) == ZQ_BID ? size : -size, was.avg + (size - was.avg) * .01f,
+                                          was.vol + size, was.secs + d };
+    }
+}
+
+/* The first trade in column k or later, from tr0. */
+static size_t trade_at(const struct heat *h, int64_t k) {
+    size_t lo = h->tr0, hi = h->ntr;
+    while (lo < hi) {
+        size_t m = (lo + hi) / 2;
+        if (h->tr[m].ts < k * h->dt) lo = m + 1;
+        else hi = m;
+    }
+    return lo - h->tr0;
+}
+
+static void mark_dot(struct heat *h, const struct dot *d) {
+    int r = (int)ceilf(dot_radius(h->dot, d) + 1);
+    mark(h, d->col - r, d->col + r);
+}
+
+/* Trades a..b-1 (from tr0) into the bubbles at the end of h->dots. show: mark what changes. */
+static void add_trades(struct heat *h, size_t a, size_t b, int show) {
+    int64_t span = h->cell_w * h->dt;
+    double tick = h->book.tick;
+    for (const struct trade *q = h->tr + h->tr0 + a, *end = h->tr + h->tr0 + b; q < end; q++) {
+        int64_t cell = q->ts / span, level = q->tick / h->cell_t;
+        float size = fabsf(q->size);
+        struct dot *d = NULL;
+        for (size_t i = h->ndots; !d && i-- && h->dots[i].cell == cell;)
+            if (h->dots[i].level == level) d = &h->dots[i];
+        if (d) {
+            if (show) mark_dot(h, d);           /* it grows, and its middle moves */
+        } else {
+            if (h->ndots == h->dots_cap) {
+                size_t cap = h->dots_cap ? h->dots_cap * 2 : 4096;
+                struct dot *n = realloc(h->dots, cap * sizeof *n);
+                if (!n) return;
+                h->dots = n;
+                h->dots_cap = cap;
+            }
+            d = &h->dots[h->ndots++];
+            *d = (struct dot){ .cell = cell, .level = level };
+        }
+        /* Where the tape starts, what's usual isn't known yet: there it's decided a bit later. */
+        float secs = (float)span / 1e9f;
+        if (!d->scale || q->secs < 60 || q->secs < secs) {
+            float usual = q->vol / (q->secs > 1 ? q->secs : 1) * secs * USUAL;
+            d->scale = usual > q->avg * SMALL ? usual : q->avg * SMALL;
+        }
+        if (q->size > 0) d->buy += size;
+        else d->sell += size;
+        double share = size / (d->buy + d->sell);
+        d->price += (q->tick * tick - d->price) * share;
+        d->off += ((double)(q->ts - cell * span) - d->off) * share;
+        d->col = cell * h->cell_w + (int64_t)(d->off / (double)h->dt);
+        if (show) mark_dot(h, d);
+    }
+}
+
+/* The bubbles of every cell that reaches into the screen. What's there already stays, only the
+ * rest gets made. A cell always has all its trades, also the ones past the newest column. */
+static void dots_goto(struct heat *h) {
+    if (!h->cell_w) set_grid(h);
+    int64_t first = (h->k - h->w + 1 - reach(h)) / h->cell_w - 1, last = h->k / h->cell_w;
+    size_t lo = trade_at(h, (first < 0 ? 0 : first) * h->cell_w), hi = trade_at(h, (last + 1) * h->cell_w);
+    int show = !h->all_dirty;
+    if (hi < h->dot_hi) {                       /* went back: these start after the right edge now */
+        while (h->ndots && h->dots[h->ndots - 1].cell > last) h->ndots--;
+        h->dot_hi = hi;
+        if (show) mark(h, h->k - reach(h), h->k);
+    }
+    if (lo >= h->dot_hi || hi <= h->dot_lo) {   /* none of them are on screen */
+        h->ndots = 0;
+        h->dot_lo = h->dot_hi = lo;
+    }
+    if (lo < h->dot_lo) {                       /* new ones on the left: made at the end, then moved */
+        size_t old = h->ndots;
+        add_trades(h, lo, h->dot_lo, show);
+        size_t n = h->ndots - old;
+        struct dot *d = malloc((n ? n : 1) * sizeof *d);
+        if (!d) { h->ndots = old; return; }
+        memcpy(d, h->dots + old, n * sizeof *d);
+        memmove(h->dots + n, h->dots, old * sizeof *d);
+        memcpy(h->dots, d, n * sizeof *d);
+        free(d);
+        h->dot_lo = lo;
+    } else if (lo > h->dot_lo) {                /* scrolled off: once it's a lot of them */
+        size_t i = 0;
+        while (i < h->ndots && h->dots[i].cell < first) i++;
+        if (i > h->ndots / 4) {
+            h->ndots -= i;
+            memmove(h->dots, h->dots + i, h->ndots * sizeof *h->dots);
+            h->dot_lo = lo;
+        }
+    }
+    if (hi > h->dot_hi) add_trades(h, h->dot_hi, hi, show);
+    h->dot_hi = hi;
 }
 
 /* ---- checkpoints */
@@ -446,7 +571,6 @@ static void checkpoint(struct heat *h) {
     memset(c, 0, sizeof *c);
     c->cursor = h->cursor;
     c->clock = h->clock;
-    c->trade_avg = h->trade_avg;
     for (int s = 0; s < 2 && l->n; s++) {
         size_t n = 0;
         for (int64_t w = l->lo >> 6; w <= l->hi >> 6; w++)
@@ -460,12 +584,6 @@ static void checkpoint(struct heat *h) {
                 c->at[s][c->n[s]] = (int32_t)i;
                 c->size[s][c->n[s]++] = l->size[s][i];
             }
-    }
-    size_t d = h->ndots;
-    while (d && h->dots[d - 1].col == h->clock / h->dt) d--;
-    if (d < h->ndots && (c->dots = malloc((h->ndots - d) * sizeof *c->dots))) {
-        c->ndots = h->ndots - d;
-        memcpy(c->dots, h->dots + d, c->ndots * sizeof *c->dots);
     }
     h->ncp++;
 }
@@ -485,7 +603,6 @@ static void restore(struct heat *h, const struct checkpoint *c) {
         }
     h->cursor = c->cursor;
     h->clock = c->clock;
-    h->trade_avg = c->trade_avg;
 }
 
 size_t heat_trim(struct heat *h, size_t most) {
@@ -498,11 +615,21 @@ size_t heat_trim(struct heat *h, size_t most) {
     memmove(h->cp, h->cp + i, h->ncp * sizeof *h->cp);
     for (size_t j = 0; j < h->ncp; j++) h->cp[j].cursor -= n;
     h->cursor -= h->cursor < n ? h->cursor : n;
+    h->looked -= h->looked < n ? h->looked : n;
+    h->dropped += (uint32_t)n;
+    size_t was = h->tr0;                        /* and its trades */
+    while (h->tr0 < h->ntr && (int32_t)(h->tr[h->tr0].at - h->dropped) < 0) h->tr0++;
+    size_t lost = h->tr0 - was;
+    h->dot_lo -= h->dot_lo < lost ? h->dot_lo : lost;
+    h->dot_hi -= h->dot_hi < lost ? h->dot_hi : lost;
     return n;
 }
 
 void heat_cut(struct heat *h, size_t n) {
     while (h->ncp && h->cp[h->ncp - 1].cursor > n) free_checkpoint(&h->cp[--h->ncp]);
+    while (h->ntr > h->tr0 && h->tr[h->ntr - 1].at - h->dropped >= n) h->ntr--;
+    if (h->looked > n) h->looked = n;
+    h->ndots = h->dot_lo = h->dot_hi = 0;
 }
 
 /* ---- moving through time */
@@ -511,12 +638,13 @@ void heat_cut(struct heat *h, size_t n) {
  * isn't known, so those columns stay empty. */
 #define HOLE 1000000000LL
 
-/* Apply events up to column `end`, then make that the newest column. 1 if anything changed. */
+/* Apply events up to column `end` and make that the newest one, drawing from..end. 1 if anything
+ * changed. */
 static int apply(struct heat *h, const struct tape *t, size_t n, int64_t end, int64_t from) {
     size_t start = h->cursor;
     int64_t k0 = h->k;
     for (; h->cursor < n; h->cursor++) {
-        if (h->cursor % CHECKPOINT == 0) checkpoint(h);
+        if (h->cursor % CHECKPOINT == 0 && !h->helping) checkpoint(h);
         const struct zq_event *e = &t->ev[h->cursor];
         int a = zq_action(e);
         int64_t clock = e->ts > h->clock ? e->ts : h->clock, k = clock / h->dt;
@@ -527,84 +655,144 @@ static int apply(struct heat *h, const struct tape *t, size_t n, int64_t end, in
         }
         if (k > end) break;
         h->clock = clock;
-        advance_to(h, k, from);
+        if (k > h->k) advance_to(h, k, from);
         if (a == ZQ_R) ladder_clear(&h->book), forget(h);
         else if (a == ZQ_A || a == ZQ_M || a == ZQ_C) {
             int64_t i = ladder_set(&h->book, zq_side(e), e->price, a == ZQ_C ? 0 : (float)e->size);
             if (i >= 0) touch(h, i);
-        } else if (a == ZQ_T) add_dot(h, k, e);
+        }
     }
-    advance_to(h, end, from);
+    if (end > h->k) advance_to(h, end, from);
     if (h->cursor == start && h->k == k0) return 0;
     raster(h, h->k);                           /* the newest one, so far */
     return 1;
 }
 
-/* Back from the last checkpoint before the first column on screen (and the dots that reach
- * into it). Columns in keep_lo..keep_hi stay as they are. */
-static void replay(struct heat *h, const struct tape *t, size_t n, int64_t end) {
-    int64_t first = end - h->w + 1, last = h->keep_lo <= h->keep_hi ? h->keep_lo - 1 : end;
-    size_t stride = (size_t)h->w * 3;
-    forget(h);
-    mark(h, first, last + 1);                   /* the next one's best bid and ask join up with it */
-    if (last < end) mark(h, end - reach(h), end);   /* dots after `end` reached into these */
-    size_t i = h->ncp;
-    while (i > 0 && h->cp[i - 1].clock / h->dt >= first - reach(h)) i--;
-    if (!i && h->ncp && !h->cp[0].cursor) i = 1;        /* the tape lost its start: this is it now */
-    if (i > 0) {
-        restore(h, &h->cp[i - 1]);
-    } else {                                    /* nothing that early: from the start */
-        ladder_clear(&h->book);
-        forget(h);
-        h->cursor = 0;
-        h->clock = 0;
-        h->trade_avg = 0;
-    }
-    int64_t from_col = h->clock / h->dt;        /* dots from here on get made again */
-    size_t lo = 0, hi = h->ndots;
+/* How many checkpoints there are up to column k: the last of those is the one to start from.
+ * 0: none, the book starts empty. */
+static size_t checkpoint_at(const struct heat *h, int64_t k) {
+    size_t lo = 0, hi = h->ncp;
     while (lo < hi) {
         size_t m = (lo + hi) / 2;
-        if (h->dots[m].col < from_col) lo = m + 1;
+        if (h->cp[m].clock / h->dt <= k) lo = m + 1;
         else hi = m;
     }
-    h->ndots = lo;
-    if (i > 0)                                  /* with another dt they were in another column: skip */
-        for (size_t d = 0; d < h->cp[i - 1].ndots; d++)
-            if (h->cp[i - 1].dots[d].col == from_col && dot_room(h)) h->dots[h->ndots++] = h->cp[i - 1].dots[d];
-    if (h->clock > 0) h->k = from_col;          /* the columns from here on get drawn again */
-    else h->k = h->cursor < n ? t->ev[h->cursor].ts / h->dt : end;
-    if (h->k > end) h->k = end;
-    /* Every column from h->k on gets drawn. The ones before it on screen, and not kept, have
-     * no data: they start empty. */
-    for (int64_t k = first < 0 ? 0 : first, stop = last < h->k - 1 ? last : h->k - 1; k <= stop; k++) {
+    return !lo && h->ncp && !h->cp[0].cursor ? 1 : lo;  /* the tape lost its start: this is it now */
+}
+
+/* Columns a..b-1: before there was any data. */
+static void draw_nothing(struct heat *h, int64_t a, int64_t b) {
+    for (int64_t k = a < 0 ? 0 : a; k < b; k++) {
         int64_t s = k % h->w;
         h->slot_k[s] = INT64_MIN;
         h->best_px[0][s] = h->best_px[1][s] = NAN;
         memset(h->cell + s * h->hb, 0, (size_t)h->nb * sizeof *h->cell);
-        for (int r = 0; r < h->hb; r++) memset(h->pix + r * stride + s * 3, 0, 3);
+        for (int r = 0; r < h->hb; r++) memset(h->pix + ((size_t)r * h->w + s) * 3, 0, 3);
+        mark(h, k, k);
     }
-    apply(h, t, n, end, first);
-    raster(h, h->k);
-    h->keep_lo = 1;
-    h->keep_hi = 0;
+}
+
+/* Draw columns a..b from the checkpoint before them. The book ends up at b. */
+static void draw_columns(struct heat *h, const struct tape *t, size_t n, int64_t a, int64_t b) {
+    size_t i = checkpoint_at(h, a);
+    if (i) {
+        restore(h, &h->cp[i - 1]);
+    } else {
+        ladder_clear(&h->book);
+        forget(h);
+        h->cursor = 0;
+        h->clock = 0;
+    }
+    h->k = h->clock > 0 ? h->clock / h->dt : h->cursor < n ? t->ev[h->cursor].ts / h->dt : b;
+    if (h->k > b) h->k = b;
+    draw_nothing(h, a, h->k);
+    if (!apply(h, t, n, b, a)) raster(h, h->k);
+}
+
+struct job { struct heat *h; const struct tape *t; size_t n; int64_t a, b; };
+static void *job_run(void *arg) {
+    struct job *j = arg;
+    if (!apply(j->h, j->t, j->n, j->b, j->a)) raster(j->h, j->h->k);
+    return NULL;
+}
+
+/* A helper has a book of its own and the rest is h's: the same screen, other columns of it. */
+static int helper_start(struct heat *w, const struct heat *h, const struct checkpoint *c) {
+    if (!w->changed) w->changed = malloc((size_t)h->hb * sizeof(int));
+    if (!w->is_changed) w->is_changed = calloc((size_t)h->hb, 1);
+    if (!w->changed || !w->is_changed || ladder_like(&w->book, &h->book)) return 0;
+    struct heat own = *w;
+    *w = *h;
+    w->book = own.book;
+    w->changed = own.changed;
+    w->is_changed = own.is_changed;
+    w->nchanged = 0;
+    w->helping = 1;
+    restore(w, c);
+    w->k = w->clock / w->dt;
+    return 1;
+}
+
+/* draw_columns on more cores: each draws what's between two checkpoints. This thread has the
+ * newest ones, so the book it ends up with is the one to go on with. */
+static void draw_all(struct heat *h, const struct tape *t, size_t n, int64_t a, int64_t b) {
+    size_t lo = checkpoint_at(h, a), hi = checkpoint_at(h, b), parts = hi - lo + 1;
+    struct job job[HELPERS];
+    pthread_t id[HELPERS];
+    int busy = 0;
+    if (parts > HELPERS + 1) parts = HELPERS + 1;
+    if (!h->helper) h->helper = calloc(HELPERS, sizeof *h->helper);
+    if (!lo || !h->helper || !h->book.n) parts = 1;
+    if (parts > 1) draw_nothing(h, a, h->cp[lo - 1].clock / h->dt);
+    for (size_t i = 0; i + 1 < parts; i++) {
+        const struct checkpoint *c = &h->cp[lo - 1 + (hi - lo) * i / parts], *next = &h->cp[lo - 1 + (hi - lo) * (i + 1) / parts];
+        int64_t to = next->clock / h->dt - 1;
+        if (to < a) continue;                   /* all of it in one column */
+        struct heat *w = &h->helper[busy];
+        job[busy] = (struct job){ w, t, n, a, to };
+        if (!helper_start(w, h, c) || pthread_create(&id[busy], NULL, job_run, &job[busy])) break;
+        busy++;
+        a = to + 1;
+    }
+    draw_columns(h, t, n, a, b);
+    for (int i = 0; i < busy; i++) pthread_join(id[i], NULL);
 }
 
 int heat_goto(struct heat *h, const struct tape *t, size_t n, int64_t end) {
-    if (end >= h->k) return apply(h, t, n, end, end - h->w + 1);
-    h->keep_lo = h->k - h->w + 1;               /* going back: what's still on screen is right */
-    h->keep_hi = end;
-    replay(h, t, n, end);
-    return 1;
+    int64_t was = h->k, first = end - h->w + 1, old = was - h->w + 1;
+    int changed = 1;
+    find_trades(h, t, n);
+    if (end < was) {                            /* back: what's still on screen is right */
+        int64_t to = old <= end ? old - 1 : end;
+        draw_columns(h, t, n, first, to);
+        if (to < end) mark(h, old, old);        /* its best bid and ask join up with the one before */
+        h->stale = to < end;
+        h->k = end;
+    } else if (end == was && h->stale) {
+        changed = 0;                            /* looking at the past */
+    } else {
+        int64_t from = was > first ? was : first;
+        size_t i = checkpoint_at(h, from);
+        if (h->stale || (i && h->cp[i - 1].cursor > h->cursor)) draw_columns(h, t, n, from, end);
+        else changed = apply(h, t, n, end, from);
+        h->stale = 0;
+    }
+    size_t dots = h->dot_hi;
+    dots_goto(h);
+    return changed || h->dot_hi != dots;
 }
 
 void heat_rebuild(struct heat *h, const struct tape *t, size_t n, int64_t end) {
     if (h->ref_band) h->ref *= (float)h->band / (float)h->ref_band;     /* zoomed: so the scale doesn't jump */
     h->ref_band = h->band;
     blank(h);
-    h->ndots = 0;           /* their columns may be another size now; replay makes the ones on screen */
+    find_trades(h, t, n);
     h->bulk = 1;
-    replay(h, t, n, end);
-    h->bulk = 0;
+    draw_all(h, t, n, end - h->w + 1, end);
+    h->bulk = h->stale = 0;
+    set_grid(h);
+    h->ndots = h->dot_lo = h->dot_hi = 0;
+    dots_goto(h);
     float ref = heat_sample_ref(h);             /* the colour scale first, so it's coloured once */
     if (ref > 0 && fabsf(ref / h->ref - 1) >= 0.3f) h->ref = ref;
     color_all(h);
@@ -618,9 +806,8 @@ void heat_center(struct heat *h, double price) {
 }
 
 double heat_mid(const struct heat *h) {
-    const struct ladder *l = &h->book;
-    if (!l->n || l->best[0] < 0 || l->best[1] >= l->n) return NAN;
-    return (l->best[0] + l->best[1] + 2 * l->base) * l->tick / 2;
+    int64_t s = h->w ? h->k % h->w : 0;
+    return h->w && h->slot_k[s] == h->k ? (h->best_px[0][s] + h->best_px[1][s]) / 2 : NAN;
 }
 
 int heat_range(const struct heat *h, double *lo, double *hi) {
@@ -649,7 +836,7 @@ float heat_level_at(const struct heat *h, int64_t k, int row, int *side) {
 const struct dot *heat_dot_at(const struct heat *h, int64_t k, int row) {
     for (size_t i = h->ndots; i--;) {           /* the last one is drawn on top */
         const struct dot *d = &h->dots[i];
-        if (d->col < k - reach(h)) break;
+        if ((d->cell + 1) * h->cell_w < k - reach(h)) break;
         float dx = (float)(k - d->col), dy = (float)(row - row_at(h->top, h->dp, d->price)), r = dot_radius(h->dot, d) + 1;
         if (dx * dx + dy * dy <= r * r) return d;
     }
@@ -767,14 +954,15 @@ static void overlay(struct heat *h, int64_t k) {
         int lo = 0, hi = 0;                            /* not needed */
         best_column(col, stride, 3, h->hb, was, best_rows(h->top, h->dp, h->best_px[0][slot], h->best_px[1][slot]), &lo, &hi);
     }
-    int64_t from = k - reach(h);
-    size_t lo = 0, hi = h->ndots;                      /* dots are in column order */
+    if (!h->ndots) return;
+    int64_t from = (k - reach(h)) / h->cell_w, to = (k + reach(h)) / h->cell_w;
+    size_t lo = 0, hi = h->ndots;                      /* dots are in the order of their cells */
     while (lo < hi) {
         size_t m = (lo + hi) / 2;
-        if (h->dots[m].col < from) lo = m + 1;
+        if (h->dots[m].cell < from) lo = m + 1;
         else hi = m;
     }
-    for (size_t i = lo; i < h->ndots && h->dots[i].col <= k + reach(h); i++) {
+    for (size_t i = lo; i < h->ndots && h->dots[i].cell <= to; i++) {
         const struct dot *d = &h->dots[i];
         dot_column(d, dot_radius(h->dot, d), (int)(k - d->col), (int)row_at(h->top, h->dp, d->price), h->hb, col, stride,
                    blend);
@@ -832,6 +1020,7 @@ void marks_take(struct marks *m, const struct heat *h) {
     m->k = h->k;
     m->dt = h->dt;
     m->dot = h->dot;
+    m->cell_w = h->cell_w;
     m->n = 0;
     if (!m->best[0] || !m->best[1]) { m->w = 0; return; }
     for (int i = 0; i < h->w; i++) {
@@ -845,7 +1034,7 @@ void marks_take(struct marks *m, const struct heat *h) {
         if (!m->cap) return;
     }
     for (size_t i = 0; i < h->ndots; i++)
-        if (h->dots[i].col > h->k - h->w - reach(h) && h->dots[i].col <= h->k) m->dots[m->n++] = h->dots[i];
+        if (h->dots[i].col > h->k - h->w - reach(h)) m->dots[m->n++] = h->dots[i];
 }
 
 void marks_free(struct marks *m) {
@@ -879,18 +1068,19 @@ void marks_draw(const struct marks *m, const struct marks *but, const struct cam
     }
     /* the dots that reach into it, in the order they came */
     int far = (int)ceilf(m->dot * 4 + 1);
-    double from = c->right - (w - x0 + far + 1) * c->dt;
+    double from = c->right - (w - x0 + far + 1) * c->dt, to = c->right - (w - x0 - tw - far - 1) * c->dt;
+    double cell = (double)m->cell_w * (double)m->dt;
     size_t a = 0, b = m->n;
     while (a < b) {
         size_t mid = (a + b) / 2;
-        if ((double)m->dots[mid].col * (double)m->dt < from) a = mid + 1;
+        if ((double)(m->dots[mid].cell + 1) * cell < from) a = mid + 1;
         else b = mid;
     }
     for (; a < m->n; a++) {
         const struct dot *d = &m->dots[a];
         double t = ((double)d->col + .5) * (double)m->dt;
         int x = (int)floor(w - (c->right - t) / c->dt) - x0;
-        if (x > tw + far) break;
+        if ((double)d->cell * cell > to) break;
         if (covers(but, t)) continue;
         float r = dot_radius(m->dot, d);
         int R = (int)ceilf(r + 1), Y = (int)row_at(c->top, c->dp, d->price);

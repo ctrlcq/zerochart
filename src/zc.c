@@ -114,7 +114,7 @@ static void paint(uint8_t *px, int cw, const struct heat *h, const uint8_t *from
     }
 }
 
-/* ---- stats for the status bar: the middle of the last 512 */
+/* ---- stats for the status bar: the middle of the last 512, or the worst */
 
 #define WIN 512
 struct win { float v[WIN]; int n, i; };
@@ -133,6 +133,11 @@ static double win_p50(const struct win *w) {
     memcpy(c, w->v, (size_t)w->n * sizeof *c);
     qsort(c, (size_t)w->n, sizeof *c, cmp_float);
     return c[w->n / 2];
+}
+static double win_max(const struct win *w) {
+    float m = 0;
+    for (int i = 0; i < w->n; i++) if (w->v[i] > m) m = w->v[i];
+    return m;
 }
 static const char *fmt_ns(double ns, char *b) {
     if (ns < 1e6) snprintf(b, 16, "%.0f µs", ns / 1e3);
@@ -174,8 +179,8 @@ static struct {
     int precision;
     char name[64], note[128], bar[1024], stats[512];
     int help, help_on;          /* the window with the keys: wanted, and on screen */
-    int64_t ref_at, drawn_at, stats_at;
-    struct win draw_w, screen_w, exch_w;
+    int64_t ref_at, drawn_at, stats_at, began;  /* began: this frame, all the work for it included */
+    struct win frame_w, screen_w, exch_w;
 
     /* live */
     const char *host, *port, *symbol;
@@ -911,7 +916,7 @@ static int cells(const char *s) {
 static void status(struct term *t) {
     int64_t n0 = now(CLOCK_MONOTONIC);
     if (n0 - z.stats_at > 250 * MS || !z.stats[0]) {
-        char a[16], b[16], c[16], col[32], where[64] = "", feed[48] = "live";
+        char a[16], b[16], c[16], d[16], col[32], where[64] = "", feed[48] = "live";
         int64_t since = now(CLOCK_REALTIME) - z.last_arrival;
         if (z.last_arrival && since > STALE)
             snprintf(feed, sizeof feed, "no data for %s", fmt_dur(since / (1000 * MS) * (1000 * MS), col));
@@ -924,13 +929,13 @@ static void status(struct term *t) {
         }
         if (z.fit) strcat(where, ", fit");
         if (z.replay)
-            snprintf(z.stats, sizeof z.stats, "replay %gx%s%s%s%s a column%sdraw %s", z.speed,
+            snprintf(z.stats, sizeof z.stats, "replay %gx%s%s%s%s a column%sframe %s, worst %s", z.speed,
                      z.paused ? (z.upto == z.tape.n ? ", end" : ", paused") : "", where, sep, col, sep,
-                     fmt_ns(win_p50(&z.draw_w), c));
+                     fmt_ns(win_p50(&z.frame_w), c), fmt_ns(win_max(&z.frame_w), d));
         else
-            snprintf(z.stats, sizeof z.stats, "%s%s%sexchange to screen %s%srelay to screen %s%s%s a column%sdraw %s",
+            snprintf(z.stats, sizeof z.stats, "%s%s%sexchange to screen %s%srelay to screen %s%s%s a column%sframe %s, worst %s",
                      feed, where, sep, fmt_ns(win_p50(&z.exch_w), a), sep, fmt_ns(win_p50(&z.screen_w), b), sep, col, sep,
-                     fmt_ns(win_p50(&z.draw_w), c));
+                     fmt_ns(win_p50(&z.frame_w), c), fmt_ns(win_max(&z.frame_w), d));
         z.stats_at = n0;
     }
     /* Too narrow for all of it: the last numbers go, one at a time, not half of one. */
@@ -968,7 +973,7 @@ static void draw(void) {
     term_flush(t);
 
     int64_t t1 = now(CLOCK_MONOTONIC);
-    win_add(&z.draw_w, (double)(t1 - t0));
+    win_add(&z.frame_w, (double)(t1 - z.began));
     if (z.pending_recv && !glide.on) {      /* a glide covers what's new */
         int64_t wall = now(CLOCK_REALTIME);
         win_add(&z.screen_w, (double)(wall - z.pending_recv));
@@ -1337,7 +1342,7 @@ int main(int argc, char **argv) {
         if (!z.replay && z.fd < 0 && t >= z.retry_at && (z.fd = dial()) < 0) z.retry_at = t + 1000 * MS;
         if (!z.ready || z.loading) continue;
         if (t < due || (!woke && t < look)) continue;
-        ran = t;
+        ran = z.began = t;
         trim();
         if (resized) { resized = 0; layout(); z.dirty = 1; }
 
