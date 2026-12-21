@@ -66,6 +66,7 @@ TCP for C clients and WebSocket (binary messages) for the browser. Same bytes on
 - `2 SYMBOL`: `count` bytes of JSON follow, a Depth `SymbolInfo` (symbol, exchange, `priceFormat`, `dataLevel` and so on). Sent once per subscription, before any events, and it's what gives the symbol its id.
 - `3 HEARTBEAT`: no payload. Sent once a second when there's nothing else, to tell apart a dead connection from a quiet market.
 - `4 ERROR`: `count` bytes of UTF-8 text.
+- `5 HISTORY`: `count` events follow, same as `EVENTS`, but from the past. Only sent if you ask for it (see below).
 
 **From the client:** one line of JSON (TCP) or a text message (WebSocket):
 
@@ -77,6 +78,20 @@ TCP for C clients and WebSocket (binary messages) for the browser. Same bytes on
 **After a `sub`** you get the `SYMBOL` frame, then an `R` and the full book with `SNAPSHOT` set, then live events. So a client never needs anything from before it subscribed.
 
 The snapshot (and every `SYMBOL` and `HEARTBEAT`) has the current `seq`, so the first live frame after it is that + 1. That way every client gets the exact same live frames, and the relay only builds each one once.
+
+**History:** add `history` to a `sub` to also get the last that many seconds:
+
+```json
+{"op": "sub", "symbols": ["binance:BTCUSDT"], "history": 3600}
+```
+
+It works the same way, just starting earlier. After the `SYMBOL` frame you get an `R` and the full book *as it was back then* (with `SNAPSHOT` set), then everything that happened since, all in `HISTORY` frames. By the end your book is the current one, so there's no second snapshot, and the next `EVENTS` frame is live.
+
+- Anything that happens while it's still sending comes as `HISTORY` too.
+- The last `HISTORY` frame has the current `seq`, so the first live frame is that + 1 (same as after a snapshot). Ignore `seq` on the ones before it.
+- `ts_recv` is 0, because old events say nothing about latency.
+- It's however much the relay has. That can be less than you asked for (it just started), or a bit more (it starts at the last full book it saved before that).
+- If the relay lost Binance for a while, there's a hole in the past too, and another `R` and snapshot after it, like in a `.zq` file.
 
 The relay listens on port 2617 (z is the 26th letter, q the 17th).
 
