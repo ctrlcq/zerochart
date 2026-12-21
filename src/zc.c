@@ -1074,7 +1074,9 @@ static void cells_draw(void) {
     int img = z.h.w + z.dom_cols, d = decimals(step, z.precision), mid_row = isnan(mid) ? -1 : (int)((top - mid) / z.h.dp / 2);
     int rows = z.h.h / 2, w = z.h.w;
     int64_t every = time_step((double)z.h.dt, 1), left = (z.h.k - w + 1) * z.h.dt;
-    term_printf(t, "\033[%d;1H\033[0;38;2;125;133;145m\033[K", rows + 1);
+    char bg[32];                                /* ours: the terminal's own can be white */
+    snprintf(bg, sizeof bg, "\033[0;48;2;%d;%d;%dm", AXIS_BG[0], AXIS_BG[1], AXIS_BG[2]);
+    term_printf(t, "\033[%d;1H%s\033[38;2;125;133;145m\033[K", rows + 1, bg);
     for (int64_t ts = time_first(left, every); ts <= z.h.k * z.h.dt; ts += every) {
         char s[16];
         time_text(s, sizeof s, ts, every, 1);
@@ -1084,7 +1086,7 @@ static void cells_draw(void) {
     char clock[16];
     clock_text(clock, sizeof clock);
     term_printf(t, "\033[%d;%dH\033[38;2;225;230;235m%s", rows + 1, img + 2, clock);
-    for (int r = 0; r < rows; r++) term_printf(t, "\033[%d;%dH\033[0m\033[K", r + 1, img + 1);
+    for (int r = 0; r < rows; r++) term_printf(t, "\033[%d;%dH%s\033[K", r + 1, img + 1, bg);
     for (double p = floor(top / step) * step; (top - p) / z.h.dp < z.h.h && p > step / 2; p -= step)
         term_printf(t, "\033[%d;%dH\033[38;2;125;133;145m %.*f", (int)((top - p) / z.h.dp / 2) + 1, img + 1, d, p);
     if (!isnan(mid) && mid_row >= 0 && mid_row < rows)

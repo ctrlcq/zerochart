@@ -69,7 +69,8 @@ void term_size(struct term *t) {
 }
 
 /* Ask about both ways of sending pixels, then DA1, which every terminal answers. Whatever
- * replies came before DA1's is what it supports. */
+ * replies came before DA1's is what it supports. Image 33 is there to edit it: Konsole can show
+ * pictures but not change them, and a chart that stopped without saying so is worse than none. */
 static int detect(struct term *t) {
     if (!t->cell_w || !t->cell_h) return GFX_NONE;
     char name[64], b64[128];
@@ -80,8 +81,9 @@ static int detect(struct term *t) {
         close(fd);
     }
     b64[base64((const uint8_t *)name, strlen(name), b64)] = 0;
-    term_printf(t, "\033_Gi=31,s=1,v=1,a=q,t=s,f=24;%s\033\\\033_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\033\\\033[?u\033[?1016$p\033[c",
-                b64);
+    term_printf(t, "\033_Gi=31,s=1,v=1,a=q,t=s,f=24;%s\033\\\033_Gi=32,s=1,v=1,a=q,t=d,f=24;AAAA\033\\", b64);
+    term_printf(t, "\033_Ga=t,i=33,s=1,v=1,f=24,q=1;AAAA\033\\\033_Ga=f,i=33,r=1,x=0,y=0,s=1,v=1,f=24;AAAA\033\\"
+                   "\033_Ga=d,d=I,i=33,q=2\033\\\033[?u\033[?1016$p\033[c");
     term_flush(t);
 
     char r[512];
@@ -106,6 +108,8 @@ static int detect(struct term *t) {
     }
     char *px = strstr(r, "\033[?1016;");                        /* 1 set, 2 not set, anything else: can't */
     t->mouse_px = px && (px[8] == '1' || px[8] == '2') && px[9] == '$';
+    const char *edit = strstr(r, "i=33");
+    if (!edit || strncmp(edit + strcspn(edit, ";\033"), ";OK", 3)) return GFX_NONE;
     if (strstr(r, "i=31;OK")) return GFX_SHM;
     if (strstr(r, "i=32;OK")) return GFX_DIRECT;
     return GFX_NONE;
