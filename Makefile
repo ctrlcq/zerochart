@@ -4,6 +4,8 @@ WARN     = -std=c2x -Wall -Wextra -Wshadow -Wno-unused-parameter
 DEBUG    = -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
 LIBS     = -lssl -lcrypto -lm
 PREFIX  ?= /usr/local
+# fish hands over PREFIX=~/.local as it is, and systemd doesn't know what ~ is
+override PREFIX := $(patsubst ~/%,$(HOME)/%,$(PREFIX))
 UNITS   ?= $(PREFIX)/share/systemd/user
 
 LIB = src/binance.c src/book.c src/net.c src/past.c src/serve.c src/zq.c
