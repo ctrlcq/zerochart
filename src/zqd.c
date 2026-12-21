@@ -76,17 +76,23 @@ static struct {
     int64_t day;
 } rec;
 
-static int rec_open(int64_t day) {
+#define PER_DAY 100             /* files: one more every start */
+
+/* The n-th file of a day, from 1. */
+static int rec_path(char *path, size_t cap, int64_t day, int n) {
     time_t t = (time_t)(day * 86400);
     struct tm tm;
     gmtime_r(&t, &tm);
+    char nth[16] = "";
+    if (n > 1) snprintf(nth, sizeof nth, ".%d", n);
+    return snprintf(path, cap, "%s/%s-%04d-%02d-%02d%s.zq", rec.dir, rec.symbol, tm.tm_year + 1900, tm.tm_mon + 1,
+                    tm.tm_mday, nth) < (int)cap ? 0 : -1;
+}
+
+static int rec_open(int64_t day) {
     char path[4096];
-    for (int n = 1; n < 100; n++) {
-        int w = n == 1 ? snprintf(path, sizeof path, "%s/%s-%04d-%02d-%02d.zq", rec.dir, rec.symbol,
-                                  tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday)
-                       : snprintf(path, sizeof path, "%s/%s-%04d-%02d-%02d.%d.zq", rec.dir, rec.symbol,
-                                  tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, n);
-        if (w >= (int)sizeof path) return -1;
+    for (int n = 1; n < PER_DAY; n++) {
+        if (rec_path(path, sizeof path, day, n)) return -1;
         if (!zq_create(&rec.f, path, rec.json)) {
             rec.day = day;
             fprintf(stderr, "zqd: recording to %s\n", path);
@@ -119,6 +125,37 @@ static int rec_write(struct binance *b) {
     }
     b->nev = n;
     return 0;
+}
+
+static int by_start(const void *a, const void *b) {
+    int64_t x = ((const struct zq_data *)a)->events->ts, y = ((const struct zq_data *)b)->events->ts;
+    return (x > y) - (x < y);
+}
+
+/* What the last runs recorded is history too. Every file that reaches into it, in order. */
+static int reload(struct past *p, int64_t t) {
+    static struct zq_data d[2 * PER_DAY];
+    int64_t from = t - p->keep, t0 = now(CLOCK_MONOTONIC);
+    size_t files = 0, events = 0;
+    int bad = 0;
+    for (int64_t day = from / DAY_NS; p->keep > 0 && day <= t / DAY_NS; day++)
+        for (int n = 1; n < PER_DAY && files < sizeof d / sizeof *d; n++) {
+            char path[4096];
+            struct zq_data *f = &d[files];
+            if (rec_path(path, sizeof path, day, n) || zq_load(f, path)) continue;
+            if (f->count && zq_action(f->events) == ZQ_R && f->events[f->count - 1].ts >= from) files++;
+            else zq_unload(f);
+        }
+    qsort(d, files, sizeof *d, by_start);
+    for (size_t i = 0; i < files; i++) {        /* two at once were two relays: the newer one goes on */
+        if (!bad) bad = past_load(p, d[i].events, d[i].count, from, i + 1 < files ? d[i + 1].events->ts : t);
+        zq_unload(&d[i]);
+    }
+    for (const struct seg *g = p->oldest; g; g = g->next) events += g->n;
+    if (events) fprintf(stderr, "zqd: %.0f min of history from %zu file%s, %zu events in %.0f ms\n",
+                        (double)(t - p->oldest->ev[0].ts) / 6e10, files, files == 1 ? "" : "s", events,
+                        (double)(now(CLOCK_MONOTONIC) - t0) / 1e6);
+    return bad;
 }
 
 /* ---- checking our book against Binance's own */
@@ -357,6 +394,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     rec.json = json;
+    if (reload(&z.past, now(CLOCK_REALTIME))) {
+        fprintf(stderr, "zqd: out of memory for history\n");
+        return 1;
+    }
 
     z.epfd = epoll_create1(EPOLL_CLOEXEC);
     z.srv.name = z.name;

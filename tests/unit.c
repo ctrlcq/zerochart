@@ -356,10 +356,85 @@ static void test_history(void) {
     free(m.snap);
 }
 
+/* The book after every event of a list, as text: what a client would have at the end of it. */
+static double book_sum(const struct zq_event *ev, size_t n, struct book *b) {
+    double sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (zq_action(&ev[i]) == ZQ_R) book_clear(b);
+        if (zq_action(&ev[i]) <= ZQ_M)
+            book_put(b, zq_side(&ev[i]), ev[i].price, zq_action(&ev[i]) == ZQ_C ? 0 : ev[i].size, zq_id(&ev[i]));
+    }
+    for (int s = 0; s < 2; s++)
+        for (size_t i = 0; i < b->side[s].cap; i++)
+            sum += b->side[s].t[i].size * (b->side[s].t[i].price + (double)b->side[s].t[i].id * 7 + s);
+    return sum;
+}
+
+/* History that came from m.all: is it everything since `from`, in pieces that start with the right
+ * book, and one that starts with the reset? */
+static void check_pieces(const struct past *p, int64_t from, size_t reset) {
+    size_t at = 0, bad = 0, pieces = 0, resets = 0;
+    struct book ours = { 0 }, theirs = { 0 };
+    for (struct seg *g = p->oldest; g; g = g->next, pieces++) {
+        const struct zq_event *e = g->ev + g->skip;             /* what's in it, without the book we put there */
+        size_t n = g->n - g->skip;
+        if (g == p->oldest) {
+            CHECK(g->skip && n && g->ev[0].ts >= from && g->ev[0].ts <= from + 1000000000);
+            while (at < m.n && memcmp(m.all + at, e, sizeof *e)) at++;
+        }
+        if (g->skip) bad += book_sum(g->ev, g->skip, &ours) != book_sum(m.all, at, &theirs);
+        else resets += at == reset;
+        bad += at + n > m.n || memcmp(m.all + at, e, n * sizeof *e);
+        at += n;
+    }
+    CHECK(!bad && at == m.n && resets == 1);
+    CHECK(pieces >= 10 && pieces <= 13);
+    book_free(&ours);
+    book_free(&theirs);
+}
+
+static void test_reload(void) {
+    memset(&m, 0, sizeof m);
+    m.ts = 1000000000000;
+    m.s = (struct server){ .name = "x:Y", .json = "{}" };       /* nobody's connected */
+    book_clear(&m.book);
+    const struct zq_event *b;
+    uint64_t id;
+    for (int i = 1; i <= LEVELS; i++) book_set(&m.book, ZQ_BID, 10000 - i, i, &id), book_set(&m.book, ZQ_ASK, 10000 + i, i, &id);
+    market_send(b, market_book(NULL, &b));
+    size_t reset = 0;
+    for (int i = 0; i < 3000; i++) {
+        if (i == 2500) {                                        /* it was off for a while */
+            m.ts += 300000000000;
+            reset = m.n;
+            size_t k = market_book(NULL, &b);
+            market_send(b, k);
+        }
+        market_step();
+    }
+    int64_t last = m.all[m.n - 1].ts, from = last - 1200000000000;
+    struct past p = { .keep = 1200000000000 };
+    CHECK(!past_load(&p, m.all, m.n, from, INT64_MAX));
+    check_pieces(&p, from, reset);
+    past_free(&p);
+
+    struct past two = { .keep = 1200000000000 };                /* two files, the first one only up to the second */
+    CHECK(!past_load(&two, m.all, m.n, from, m.all[reset].ts));
+    CHECK(!past_load(&two, m.all + reset, m.n - reset, from, INT64_MAX));
+    check_pieces(&two, from, reset);
+    past_free(&two);
+    struct past off = { 0 };
+    CHECK(!past_load(&off, m.all, m.n, from, INT64_MAX) && !off.oldest);
+    past_free(&m.past);
+    book_free(&m.book);
+    free(m.all);
+    free(m.snap);
+}
+
 int main(void) {
     struct { const char *name; void (*fn)(void); } tests[] = {
         { "decimal", test_decimal }, { "book", test_book },       { "file", test_file },
-        { "binance", test_binance }, { "history", test_history },
+        { "binance", test_binance }, { "history", test_history }, { "reload", test_reload },
     };
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         int before = fails;

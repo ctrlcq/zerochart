@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "../src/book.h"
 #include "../src/zq.h"
@@ -24,6 +25,7 @@ int main(int argc, char **argv) {
     book_clear(&bk);
     double *px = calloc(1 << 24, sizeof *px);
     int *sd = calloc(1 << 24, sizeof *sd);
+    uint64_t ids = 0;
     for (uint64_t i = 0; i < d.count; i++) {
         const struct zq_event *e = &d.events[i];
         int a = zq_action(e), s = zq_side(e);
@@ -32,10 +34,16 @@ int main(int argc, char **argv) {
         by_action[a]++;
         snapshot += zq_flags(e) & ZQ_SNAPSHOT;
         if (i && e->ts < d.events[i - 1].ts) backwards++;
-        if (a == ZQ_R) { book_clear(&bk); continue; }
+        if (a == ZQ_R) {                                   /* a new book, with ids of its own */
+            book_clear(&bk);
+            memset(px, 0, ids * sizeof *px);
+            ids = 0;
+            continue;
+        }
         if (a == ZQ_A || a == ZQ_M || a == ZQ_C) {
             if (id >= 1 << 24) { puts("FAIL: id too big for this check"); return 1; }
             if (a == ZQ_A && px[id] && px[id] != e->price) { printf("FAIL: id %llu reused\n", (unsigned long long)id); bad = 1; }
+            if (id >= ids) ids = id + 1;
             px[id] = e->price;
             sd[id] = s;
             book_set(&bk, s, e->price, a == ZQ_C ? 0 : e->size, &unused);

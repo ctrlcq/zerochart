@@ -63,6 +63,15 @@ int book_set(struct book *b, int side, double price, double size, uint64_t *id) 
     return size == 0 ? ZQ_C : was == 0 ? ZQ_A : ZQ_M;
 }
 
+int book_put(struct book *b, int side, double price, double size, uint64_t id) {
+    struct side_map *m = &b->side[side];
+    if (m->used * 2 >= m->cap && grow(m)) return -1;
+    struct level *l = probe(m, price);
+    m->used += !l->id;
+    *l = (struct level){ price, size, id };
+    return 0;
+}
+
 size_t book_events(const struct book *b, int64_t ts, struct zq_event **buf, size_t *len, size_t *cap) {
     size_t need = *len + 1 + b->side[0].used + b->side[1].used;
     if (need > *cap) {

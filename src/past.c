@@ -5,6 +5,8 @@
 #include <string.h>
 #include <sys/mman.h>
 
+#include "book.h"
+
 #define START ((size_t)1 << 20)         /* bytes */
 
 /* mremap moves the pages, not the bytes, so growing never copies. */
@@ -55,6 +57,45 @@ int past_due(const struct past *p, int64_t ts) {
 }
 
 int past_cut(struct past *p, const struct zq_event *book, size_t n) { return n ? start(p, book, n, n) : 0; }
+
+int past_load(struct past *p, const struct zq_event *ev, size_t n, int64_t from, int64_t until) {
+    if (p->keep <= 0) return 0;
+    struct book b = { 0 };
+    struct zq_event *snap = NULL;
+    size_t len, cap = 0, done = 0, i = 0;       /* everything before `done` is in */
+    int on = 0, bad = 0;                        /* on: it's got to `from` */
+    while (i < n && !bad) {
+        size_t start = i;                       /* one message at a time: its flags say where it ends */
+        int64_t ts = ev[i].ts;
+        if (ts >= until) break;
+        int reset = zq_action(&ev[i]) == ZQ_R;
+        if (reset) book_clear(&b);
+        do {
+            const struct zq_event *e = &ev[i];
+            if (zq_action(e) <= ZQ_M && zq_side(e) <= ZQ_ASK)
+                bad |= book_put(&b, zq_side(e), e->price, zq_action(e) == ZQ_C ? 0 : e->size, zq_id(e));
+        } while (zq_flags(&ev[i++]) & ZQ_MORE && i < n);
+
+        if (!on && ts < from) continue;
+        if (reset) {                            /* has its own book */
+            if (on) bad |= past_add(p, ev + done, start - done);
+            bad |= past_add(p, ev + start, i - start);
+        } else if (!on || past_due(p, ts)) {
+            if (on) bad |= past_add(p, ev + done, i - done);
+            len = 0;
+            size_t k = book_events(&b, ts, &snap, &len, &cap);
+            bad |= !k || past_cut(p, snap, k);
+        } else {
+            continue;
+        }
+        on = 1;
+        done = i;
+    }
+    if (on) bad |= past_add(p, ev + done, i - done);
+    book_free(&b);
+    free(snap);
+    return bad ? -1 : 0;
+}
 
 struct seg *past_from(const struct past *p, int64_t ts) {
     struct seg *g = p->oldest;
