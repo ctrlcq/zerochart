@@ -42,7 +42,7 @@ static_assert(sizeof(struct zq_event) == 32);
 
 Feeds that only give price levels (Binance and most crypto) get one fake order per level, the same way Depth's `l2Events` does it:
 - A new level is an `A`, a size change is an `M`, and a level that's gone is a `C`.
-- The order id stays the same for a (side, price) for the whole stream.
+- The order id stays the same for a (side, price) until the next `R`.
 - Trades are `T` with order id 0. (They don't change the book by themselves, the next level update does.)
 
 ## The wire
@@ -90,7 +90,7 @@ It works the same way, just starting earlier. After the `SYMBOL` frame you get a
 - Anything that happens while it's still sending comes as `HISTORY` too.
 - The last `HISTORY` frame has the current `seq`, so the first live frame is that + 1 (same as after a snapshot). Ignore `seq` on the ones before it.
 - `ts_recv` is 0, because old events say nothing about latency.
-- It's however much the relay has. That can be less than you asked for (it just started), or a bit more (it starts at the last full book it saved before that).
+- It's however much the relay has. That can be less than you asked for (it hasn't recorded that much yet), or a bit more (it starts at the last full book it saved before that).
 - If the relay lost Binance for a while, there's a hole in the past too, and another `R` and snapshot after it, like in a `.zq` file.
 
 The relay listens on port 2617 (z is the 26th letter, q the 17th).
