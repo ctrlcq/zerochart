@@ -4,6 +4,7 @@ WARN     = -std=c2x -Wall -Wextra -Wshadow -Wno-unused-parameter
 DEBUG    = -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
 LIBS     = -lssl -lcrypto -lm
 PREFIX  ?= /usr/local
+UNITS   ?= $(PREFIX)/share/systemd/user
 
 LIB = src/binance.c src/book.c src/net.c src/past.c src/serve.c src/zq.c
 HDR = $(wildcard src/*.h)
@@ -59,9 +60,11 @@ test: tests/unit tests/zqcheck
 install: zqd zc
 	install -Dm755 zqd $(DESTDIR)$(PREFIX)/bin/zqd
 	install -Dm755 zc $(DESTDIR)$(PREFIX)/bin/zc
+	install -d $(DESTDIR)$(UNITS)
+	sed 's|@BIN@|$(PREFIX)/bin|' zqd.service > $(DESTDIR)$(UNITS)/zqd.service
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/zqd $(DESTDIR)$(PREFIX)/bin/zc
+	rm -f $(DESTDIR)$(PREFIX)/bin/zqd $(DESTDIR)$(PREFIX)/bin/zc $(DESTDIR)$(UNITS)/zqd.service
 
 clean:
 	rm -rf zqd zqd-debug zc zc-debug tests/zqtail tests/unit tests/zqcheck tests/heatcheck tests/zqplay tests/zqd-fake tests/bench tests/out

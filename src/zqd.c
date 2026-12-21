@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -18,6 +19,7 @@
 #define SEC 1000000000LL
 
 static volatile sig_atomic_t stop;
+static int failed;              /* why it stopped: the exit code */
 static void on_signal(int s) {
     static const char msg[] = "\nzqd: stopping (again to quit right away)\n";
     if (s != SIGALRM) write(2, msg, sizeof msg - 1);
@@ -73,7 +75,8 @@ static const char *fmt_ns(double ns, char *buf) {
 static struct {
     const char *dir, *symbol, *json;
     struct zq_file f;
-    int64_t day;
+    int64_t day, retry_at;
+    int off;                    /* the disk's full or broken: still serving, not recording */
 } rec;
 
 #define PER_DAY 100             /* files: one more every start */
@@ -100,20 +103,45 @@ static int rec_open(int64_t day) {
         }
         if (errno != EEXIST) break;
     }
-    fprintf(stderr, "zqd: can't create a file in %s: %s\n", rec.dir, strerror(errno));
     return -1;
 }
 
-static int rec_write(struct binance *b) {
+/* Recording never takes the last bit of the disk: other programs break without it. */
+static int rec_room(void) {
+    struct statvfs v;
+    uint64_t most = rec.off ? 1 << 30 : 1 << 29;        /* stops at 512 MB, goes on at 1 GB */
+    return statvfs(rec.dir, &v) || (uint64_t)v.f_bavail * v.f_frsize > most;
+}
+
+static void rec_stop(int64_t t, const char *why) {
+    if (rec.f.f) fclose(rec.f.f);       /* like a crash would leave it: still reads fine */
+    rec.f.f = NULL;
+    rec.retry_at = t + 10 * SEC;
+    if (!rec.off) fprintf(stderr, "zqd: not recording to %s: %s\n", rec.dir, why);
+    rec.off = 1;
+}
+
+/* What's written so far goes to the disk. Every second, so a crash loses that at most. */
+static void rec_flush(int64_t t) {
+    if (!rec.f.f) return;
+    if (fflush(rec.f.f) || ferror(rec.f.f)) rec_stop(t, strerror(errno));
+    else if (!rec_room()) rec_stop(t, "the disk is almost full");
+}
+
+/* -1: it couldn't even start. */
+static int rec_write(struct binance *b, int64_t t) {
     if (!b->nev) return 0;
     int64_t day = b->ev[0].ts / DAY_NS;
-    if (!rec.f.f) return rec_open(day) ? -1 : (zq_write(&rec.f, b->ev, b->nev), 0);
-    if (day == rec.day) return zq_write(&rec.f, b->ev, b->nev), 0;
+    if (rec.f.f && day <= rec.day)      /* a trade can come a few ms after midnight's first depth update */
+        return zq_write(&rec.f, b->ev, b->nev), 0;
+    if (rec.f.f) zq_close(&rec.f);
+    if (t < rec.retry_at) return 0;
+    if (!rec_room()) return rec_stop(t, "the disk is almost full"), 0;
+    if (rec_open(day)) return rec_stop(t, strerror(errno)), rec.day ? 0 : -1;
+    rec.off = 0;
 
-    /* A new day starts with the whole book, so it never needs yesterday. The snapshot is
+    /* Every file starts with the whole book, so a new day never needs yesterday. The snapshot is
      * the book after this message, so only its trades still need writing. */
-    zq_close(&rec.f);
-    if (rec_open(day)) return -1;
     size_t n = b->nev;
     if (zq_action(&b->ev[0]) != ZQ_R) {
         binance_snapshot_events(b, b->ev[0].ts);
@@ -214,7 +242,7 @@ static struct {
     struct server srv;
     struct past past;
     int epfd, connected, backoff, pinged, check_every, checking;
-    int64_t reconnect_at, live_at, heard_at, last_check, last_flush, last_report, blocked_until;
+    int64_t reconnect_at, live_at, heard_at, last_check, last_flush, last_report, report_every, blocked_until;
     struct rest_book rb;
     char symbol[32], name[48];
     struct zq_event *snap;
@@ -289,7 +317,7 @@ static void on_message(const char *m, size_t n) {
     int64_t t2 = now(CLOCK_MONOTONIC);
     if (keep_past()) {
         fprintf(stderr, "zqd: out of memory for history\n");
-        stop = 1;
+        stop = failed = 1;
         return;
     }
 
@@ -304,9 +332,9 @@ static void on_message(const char *m, size_t n) {
     /* in 0.1 ms. Skips what queued up while we were busy downloading a book */
     if (z.b.kind == MSG_TRADE && z.b.exch_ts > z.blocked_until) hist_add(&z.net_h, (recv - z.b.exch_ts) / 10000);
 
-    if (rec_write(&z.b)) { stop = 1; return; }
-    if (t2 - z.last_flush >= SEC) {          /* a crash loses a second at most */
-        fflush(rec.f.f);
+    if (rec_write(&z.b, t2)) { stop = failed = 1; return; }
+    if (t2 - z.last_flush >= SEC) {
+        rec_flush(t2);
         z.last_flush = t2;
     }
 
@@ -339,7 +367,7 @@ static void on_feed(void) {
 }
 
 static void report(int64_t t) {
-    if (t - z.last_report < 10 * SEC) return;
+    if (t - z.last_report < z.report_every) return;
     z.last_report = t;
     char a[16], b[16], c[16], d[16], e[16];
     fprintf(stderr, "zqd: %llu msgs, %llu events | depth %s p50, %s p99 | trade %s p50 | exchange to us ~%.1f ms | "
@@ -356,7 +384,7 @@ static void report(int64_t t) {
 static void usage(FILE *f) {
     fprintf(f,
             "usage: zqd [-o dir] [-l addr] [-p port] [-H seconds] [-s] [-c seconds] [-t seconds] [symbol]\n"
-            "  -o dir      where to record .zq files (default: .)\n"
+            "  -o dir      where to record .zq files (default: ~/.local/share/zerochart)\n"
             "  -l addr     address to serve on (default: 127.0.0.1, this machine only)\n"
             "  -p port     port to serve on (default: " ZQ_PORT ")\n"
             "  -H seconds  history to keep in memory for clients (default: 3600, 0 for none)\n"
@@ -369,7 +397,12 @@ static void usage(FILE *f) {
 int main(int argc, char **argv) {
     int run_for = 0, spin = 0, opt;
     const char *addr = "127.0.0.1", *port = ZQ_PORT;
-    rec.dir = ".";
+    static char dir[4096];
+    const char *data = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
+    if (data && *data) snprintf(dir, sizeof dir, "%s/zerochart", data);
+    else snprintf(dir, sizeof dir, "%s/.local/share/zerochart", home ? home : ".");
+    rec.dir = dir;
+    z.report_every = isatty(2) ? 10 * SEC : 3600 * SEC;     /* a log doesn't need it that often */
     z.past.keep = 3600 * SEC;
     while ((opt = getopt(argc, argv, "o:l:p:H:sc:t:hv")) != -1) {
         switch (opt) {
@@ -453,5 +486,5 @@ int main(int argc, char **argv) {
     rest_book_free(&z.rb);
     zq_close(&rec.f);
     free(z.snap);
-    return 0;
+    return failed;
 }

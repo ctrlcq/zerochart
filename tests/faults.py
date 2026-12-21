@@ -3,7 +3,7 @@
 a client of its own, all at once. After it, the client's book has to be the market's again.
 
 usage: make faults, or tests/faults.py [name...]"""
-import asyncio, base64, hashlib, json, os, random, signal, socket, ssl, struct, subprocess, sys, time
+import asyncio, base64, hashlib, json, os, random, resource, signal, socket, ssl, struct, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = f"{HERE}/out/faults"
@@ -31,6 +31,7 @@ class Binance:
         self.u = 1000
         self.paused = False
         self.skip = 0                       # messages to lose
+        self.shift = 0                      # ms its clock is ahead
         self.conns = {}                     # writer: queue of messages
         self.accepted, self.asked, self.opened = [], [], []    # when: connections, books, streams
         self.pings = 0
@@ -59,9 +60,9 @@ class Binance:
                 else:
                     self.book[s].pop(p, None)
                 side[s].append([f"{p / 100:.8f}", f"{q:.8f}"])
-            now = int(time.time() * 1000)
+            now = int(time.time() * 1000) + self.shift
             depth = {"e": "depthUpdate", "E": now, "s": "BTCUSDT", "U": first, "u": self.u, "b": side[0], "a": side[1]}
-            trade = {"e": "trade", "E": now, "s": "BTCUSDT", "t": self.u, "p": "45000.00000000", "q": "0.10000000", "T": now, "m": True}
+            trade = {"e": "trade", "E": now - 3, "s": "BTCUSDT", "t": self.u, "p": "45000.00000000", "q": "0.10000000", "T": now, "m": True}
             if self.skip:
                 self.skip -= 1
                 continue
@@ -229,7 +230,7 @@ class Case:
         env = dict(os.environ, FAKE_PORT=str(self.m.port), SSL_CERT_FILE=CERT)
         self.log = open(f"{self.dir}/log", "w")
         self.p = await asyncio.create_subprocess_exec(f"{HERE}/zqd-fake", "-o", self.dir, "-p", str(self.port), "BTCUSDT",
-                                                      env=env, stderr=self.log)
+                                                      env=env, stderr=self.log, restore_signals=False)
         self.c = Client(self.port)
         self.t = asyncio.create_task(self.c.run())
         await self.until(lambda: self.c.books and self.c.events > 1700, 15, "it never started")
@@ -444,6 +445,25 @@ async def frozen(c):
     c.c.quiet = 0
     c.calm(c.m.accepted, t, 0, "reconnects")
 
+async def midnight(c):
+    """A new file, one, even though a trade from before midnight comes after it."""
+    day = 86400000
+    c.m.shift = day - int(time.time() * 1000) % day - 1000
+    await asyncio.sleep(3)
+    files = [f for f in os.listdir(c.dir) if f.endswith(".zq")]
+    if len(files) != 2 or any(f.endswith(".2.zq") for f in files):
+        raise Failed(f"files: {files}")
+
+async def full_disk(c):
+    """It can't write anymore: clients shouldn't notice. Once it can, it goes on in a new file."""
+    resource.prlimit(c.p.pid, resource.RLIMIT_FSIZE, (70000, resource.RLIM_INFINITY))
+    log = lambda: open(f"{c.dir}/log").read()
+    await c.until(lambda: "not recording" in log(), 15, "it didn't notice")
+    resource.prlimit(c.p.pid, resource.RLIMIT_FSIZE, (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
+    await c.until(lambda: log().count("recording to") == 3, 12, "it doesn't go on")
+    await asyncio.sleep(1.5)
+    c.calm(c.m.accepted, time.monotonic() - 20, 3, "connections")
+
 async def ctrl_c(c):
     """In the middle of trying to connect."""
     c.m.accept = "hang"
@@ -453,7 +473,7 @@ async def ctrl_c(c):
 
 
 FAULTS = [closed, reset, last_ping, goodbye, cut_off, silent, quiet, lost, refused, swallowed, closes, no_answer, no_upgrade, too_many,
-          half_a_book, garbage, old_book, frozen, ctrl_c]
+          half_a_book, garbage, old_book, frozen, midnight, full_disk, ctrl_c]
 
 
 async def run(fault):

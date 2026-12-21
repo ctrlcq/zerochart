@@ -1,0 +1,11 @@
+[Unit]
+Description=zqd - zerochart's relay
+Documentation=https://github.com/ctrlcq/zerochart
+
+[Service]
+ExecStart=@BIN@/zqd
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
