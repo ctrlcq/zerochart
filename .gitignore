@@ -11,3 +11,4 @@
 /tests/bench
 /tests/out/
 *.zq
+/bench/zcbench

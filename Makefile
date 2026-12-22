@@ -56,6 +56,13 @@ faults: tests/zqd-fake tests/zqcheck
 tests/bench:tests/bench.c $(LIB) $(HDR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(LDFLAGS) -o $@ tests/bench.c $(LIB) $(LIBS)
 
+# zc in a terminal that answers like kitty, timed. See bench/zcbench.c
+bench/zcbench: bench/zcbench.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(LDFLAGS) -o $@ bench/zcbench.c -lutil
+
+bench: zc tests/zqplay bench/zcbench
+	sh bench/run.sh $(ZQ)
+
 test: tests/unit tests/zqcheck
 	./tests/unit
 
@@ -72,6 +79,6 @@ uninstall:
 	      $(DESTDIR)$(PREFIX)/share/man/man1/zqd.1 $(DESTDIR)$(PREFIX)/share/man/man1/zc.1
 
 clean:
-	rm -rf zqd zqd-debug zc zc-debug tests/zqtail tests/unit tests/zqcheck tests/heatcheck tests/zqplay tests/zqd-fake tests/bench tests/out
+	rm -rf zqd zqd-debug zc zc-debug tests/zqtail tests/unit tests/zqcheck tests/heatcheck tests/zqplay tests/zqd-fake tests/bench tests/out bench/zcbench
 
-.PHONY: all test faults install uninstall clean
+.PHONY: all bench test faults install uninstall clean

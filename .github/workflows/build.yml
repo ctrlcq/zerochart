@@ -28,4 +28,4 @@ jobs:
       - name: zqd against a broken Binance
         run: make CC=${{ matrix.cc }} faults
       - name: the rest builds
-        run: make CC=${{ matrix.cc }} CFLAGS="-O2 -Werror" tests/heatcheck tests/zqplay tests/bench zc-debug zqd-debug
+        run: make CC=${{ matrix.cc }} CFLAGS="-O2 -Werror" tests/heatcheck tests/zqplay tests/bench bench/zcbench zc-debug zqd-debug
