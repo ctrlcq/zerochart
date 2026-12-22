@@ -122,7 +122,7 @@ So if a file has `count` 0 but events after the header, it got cut off mid-write
 - Each diff message turns into `A`/`M`/`C` events, all with `MORE` set except the last one.
 - If a diff's first update id doesn't follow the last one, a message got lost. Resync (another `R` and snapshot).
 - Trades are `T`, with side `A` when the buyer was the maker (so a seller hit the bid), and `B` otherwise.
-- `ts` is the exchange's event time. Binance gives it in ms, so it's times 1,000,000.
+- `ts` is the exchange's time: for a trade when it traded (`T`, the same as Binance's own candles), for a depth update when Binance sent it (`E`, the only time it has). Binance gives them in ms, so it's times 1,000,000.
 - Depth and trades come in on two separate streams, so `ts` is only mostly ascending (a trade can be a few ms older than the depth update before it). Which is annoying, but better than faking the exchange's times.
 
 ## What changes where
