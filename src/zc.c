@@ -297,10 +297,8 @@ static void center(double price) {
  * clearly off (over 90% or under 40% of the height) and otherwise just slides, so it doesn't
  * keep jumping. Outgrown, it leaves more room (70%): a move that keeps going would need
  * another re-zoom, and each one redraws everything. */
-static void fit(int force) {
+static void fit_to(double lo, double hi, int force) {
     struct heat *h = &z.h;
-    double lo, hi;
-    if (!h->top || !heat_range(h, &lo, &hi)) return;
     double range = hi - lo;
     int big = range > 0.9 * h->h * h->dp;
     /* no closer than a tick a row, but some coins only cost 40 ticks: for them 2%, or 40 ticks */
@@ -315,6 +313,33 @@ static void fit(int force) {
         return;
     }
     if (force || off || big) z.vt = (h->top - (lo + hi) / 2) / h->dp - h->h / 2.0;
+}
+
+static void fit(int force) {
+    double lo, hi;
+    if (z.h.top && heat_range(&z.h, &lo, &hi)) fit_to(lo, hi, force);
+}
+
+/* Where the trades went in columns end-w+1..end, from the tape: zoomed in time, that's known
+ * before the heatmap is drawn, so it's drawn once, fitted. The book hugs the trades. */
+static int trade_range(int64_t end, double *lo, double *hi) {
+    const struct zq_event *ev = z.tape.ev;
+    int64_t dt = z.h.dt, t0 = (end - z.h.w + 1) * dt, t1 = (end + 1) * dt;
+    size_t a = 0, b = z.upto;
+    while (a < b) {                             /* ts is in order, give or take a few ms */
+        size_t m = (a + b) / 2;
+        if (ev[m].ts < t0) a = m + 1;
+        else b = m;
+    }
+    double l = INFINITY, u = -INFINITY;
+    for (size_t i = a; i < z.upto && ev[i].ts < t1; i++) {
+        if (zq_action(&ev[i]) != ZQ_T) continue;
+        l = ev[i].price < l ? ev[i].price : l;
+        u = ev[i].price > u ? ev[i].price : u;
+    }
+    if (!(l <= u)) return 0;
+    *lo = l, *hi = u;
+    return 1;
 }
 
 /* ---- live */
@@ -729,6 +754,8 @@ static int pic_for(const struct cam *c) {
 /* The heatmap has to be redrawn. If that's a zoom, glide there. */
 static void rebuild(void) {
     struct heat *h = &z.h;
+    double lo, hi;                              /* zoomed in time and fitted: the price fits right away */
+    if (z.fit && z.by_hand && h->top && h->dt != seen.dt && trade_range(z.end, &lo, &hi)) fit_to(lo, hi, 1);
     int zoomed = g.strips && glide.px && (h->dt != seen.dt || h->dp != seen.dp);
     if (z.live && !z.by_hand && !glide.on) zoomed = 0;      /* price outgrew the screen: no time for that */
     struct cam from = glide.on ? glide.at : seen.cam;
