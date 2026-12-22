@@ -1,0 +1,31 @@
+name: build
+
+on: [push, pull_request]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: openssl
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
+      - name: build
+        run: make CC=${{ matrix.cc }} CFLAGS="-O2 -Werror"
+      - name: smoke test
+        run: |
+          ./zqd -V
+          ./zc -V
+          ./zqd -h
+          ./zc -h
+      # the sanitizers break on the runner's random address layout without this
+      - name: sanitizers
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: unit tests
+        run: make CC=${{ matrix.cc }} test
+      - name: zqd against a broken Binance
+        run: make CC=${{ matrix.cc }} faults
+      - name: the rest builds
+        run: make CC=${{ matrix.cc }} CFLAGS="-O2 -Werror" tests/heatcheck tests/zqplay tests/bench zc-debug zqd-debug
