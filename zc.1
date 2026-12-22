@@ -1,0 +1,126 @@
+.TH ZC 1 2026-12-22 "zerochart 0.1.0" "User Commands"
+.SH NAME
+zc \- a live order book heatmap for the terminal
+.SH SYNOPSIS
+.B zc
+.RB [ \-h
+.IR host ]
+.RB [ \-p
+.IR port ]
+.RI [ symbol ]
+.br
+.B zc
+.RB [ \-a
+.IR secs ]
+.RB [ \-d
+.IR ms ]
+.RB [ \-r
+.IR speed ]
+.I file.zq
+.br
+.B zc
+.B \-P
+.I out.ppm
+.RB [ \-g
+.IR W x H ]
+.RB [ \-a
+.IR secs ]
+.RB [ \-d
+.IR ms ]
+.I file.zq
+.SH DESCRIPTION
+.B zc
+draws an order book as a heatmap: time goes right, price goes up, and the
+size resting at each price is its heat. Trades are drawn as bubbles, and
+the best bid and ask as lines.
+.PP
+With no file it connects to
+.BR zqd (1)
+and draws the book live, starting with the history zqd keeps (an hour by
+default). Given a
+.I .zq
+file it replays that recording.
+.PP
+Zoomed out, levels add up into bands, so big orders still stand out.
+Going back in time replays from the nearest saved book, which zc keeps
+every 32768 events.
+.PP
+In terminals with the kitty graphics protocol (kitty, Ghostty) the chart
+is drawn as pictures, through shared memory where it can. Elsewhere it
+falls back to text with half blocks, at a much lower resolution.
+.PP
+Hovering over the chart shows the price, time, size and trades there.
+.SH OPTIONS
+.TP
+.BI \-h " host"
+The zqd to connect to (default 127.0.0.1).
+.B \-h
+on its own prints a short help and exits.
+.TP
+.BI \-p " port"
+Its port (default 2617).
+.TP
+.I symbol
+What to draw (default
+.BR binance:BTCUSDT ).
+.TP
+.BI \-a " secs"
+Start this many seconds into the recording (default: the start, or the
+end for
+.BR \-P ).
+.TP
+.BI \-d " ms"
+Time per column (default 100).
+.TP
+.BI \-r " speed"
+Replay speed (default 1).
+.TP
+.BI \-P " out.ppm"
+Draw one frame of the recording to a PPM file and exit.
+.TP
+.BI \-g " W" x H
+That frame's size in pixels (default 1600x900).
+.TP
+.BR \-v ", " \-V
+Print the version and exit.
+.SH KEYS
+.TP
+.B arrows
+Pan. Hold to keep going.
+.TP
+.BR + " " \-
+Zoom time.
+.TP
+.BR [ " " ]
+Zoom price.
+.TP
+.B f
+Back to now, and fit the price to the screen.
+.TP
+.BR c ", " C
+More, less contrast: fade thin levels out, or show every one.
+.TP
+.B d
+The ladder (DOM) next to the price axis, on or off. Off by default.
+.TP
+.B space
+Pause (replays).
+.TP
+.BR , " " .
+Slower, faster (replays).
+.TP
+.B k
+All of these on screen.
+.TP
+.B q
+Quit.
+.SH MOUSE
+Drag to pan, scroll to zoom time, and ctrl+scroll to zoom price.
+Scrolling on an axis zooms only that one.
+.SH ENVIRONMENT
+.TP
+.B ZC_CELLS
+If set, draw with text even where pictures would work.
+.SH SEE ALSO
+.BR zqd (1),
+https://github.com/ctrlcq/zerochart

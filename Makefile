@@ -62,11 +62,14 @@ test: tests/unit tests/zqcheck
 install: zqd zc
 	install -Dm755 zqd $(DESTDIR)$(PREFIX)/bin/zqd
 	install -Dm755 zc $(DESTDIR)$(PREFIX)/bin/zc
+	install -Dm644 zqd.1 $(DESTDIR)$(PREFIX)/share/man/man1/zqd.1
+	install -Dm644 zc.1 $(DESTDIR)$(PREFIX)/share/man/man1/zc.1
 	install -d $(DESTDIR)$(UNITS)
 	sed 's|@BIN@|$(PREFIX)/bin|' zqd.service > $(DESTDIR)$(UNITS)/zqd.service
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/zqd $(DESTDIR)$(PREFIX)/bin/zc $(DESTDIR)$(UNITS)/zqd.service
+	rm -f $(DESTDIR)$(PREFIX)/bin/zqd $(DESTDIR)$(PREFIX)/bin/zc $(DESTDIR)$(UNITS)/zqd.service \
+	      $(DESTDIR)$(PREFIX)/share/man/man1/zqd.1 $(DESTDIR)$(PREFIX)/share/man/man1/zc.1
 
 clean:
 	rm -rf zqd zqd-debug zc zc-debug tests/zqtail tests/unit tests/zqcheck tests/heatcheck tests/zqplay tests/zqd-fake tests/bench tests/out

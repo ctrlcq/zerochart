@@ -1,0 +1,124 @@
+.TH ZQD 1 2026-12-22 "zerochart 0.1.0" "User Commands"
+.SH NAME
+zqd \- records an order book and serves it live
+.SH SYNOPSIS
+.B zqd
+.RB [ \-o
+.IR dir ]
+.RB [ \-k
+.IR days ]
+.RB [ \-l
+.IR addr ]
+.RB [ \-p
+.IR port ]
+.RB [ \-H
+.IR seconds ]
+.RB [ \-s ]
+.RB [ \-c
+.IR seconds ]
+.RB [ \-t
+.IR seconds ]
+.RI [ symbol ]
+.SH DESCRIPTION
+.B zqd
+keeps a Binance spot order book and its trades, records them to
+.I .zq
+files, and serves them live to clients such as
+.BR zc (1).
+It's meant to run all the time, as the systemd user service
+.BR zqd .
+.PP
+Clients get the history zqd keeps in memory first, then every event as it
+comes in. After a restart zqd reads that history back from its
+recordings.
+.PP
+If a message from Binance goes missing or the connection drops, zqd
+starts again from a fresh book and tells its clients.
+.PP
+The format, on disk and on the wire, is in
+.I docs/protocol.md
+in the source.
+.SH OPTIONS
+.TP
+.BI \-o " dir"
+Where recordings go (default
+.IR $XDG_DATA_HOME/zerochart ,
+or
+.IR ~/.local/share/zerochart ).
+.TP
+.BI \-k " days"
+Delete this symbol's recordings once they're older than this many days
+(default: keep them all). Only files with names zqd itself would give are
+deleted.
+.TP
+.BI \-l " addr"
+Address to serve on (default 127.0.0.1, this machine only).
+.TP
+.BI \-p " port"
+Port to serve on (default 2617: z is the 26th letter, q the 17th).
+.TP
+.BI \-H " seconds"
+History to keep in memory for clients (default 3600, 0 for none).
+.TP
+.B \-s
+Spin instead of sleeping between messages: lower latency, but one core
+at 100%.
+.TP
+.BI \-c " seconds"
+Every so often, check the book against Binance's own.
+.TP
+.BI \-t " seconds"
+Stop after this long.
+.TP
+.I symbol
+A Binance spot symbol (default
+.BR BTCUSDT ).
+.TP
+.B \-h
+Print a short help and exit.
+.TP
+.BR \-v ", " \-V
+Print the version and exit.
+.SH FILES
+.TP
+.I dir/SYMBOL-YYYY-MM-DD.zq
+One file per UTC day. A restart on the same day starts
+.IR .2.zq ,
+then
+.IR .3.zq ,
+and so on.
+.PP
+Recording stops while the disk has less than 512 MB free, and starts
+again at 1 GB.
+.SH SERVICE
+.B make install
+puts a user unit in
+.IR $PREFIX/share/systemd/user .
+To start it, and keep it recording after you log out:
+.PP
+.RS
+.nf
+systemctl \-\-user daemon\-reload
+systemctl \-\-user enable \-\-now zqd
+loginctl enable\-linger
+.fi
+.RE
+.PP
+To give it flags:
+.PP
+.RS
+.nf
+systemctl \-\-user edit \-\-stdin zqd <<'EOF'
+[Service]
+ExecStart=
+ExecStart=%h/.local/bin/zqd \-k 7
+EOF
+systemctl \-\-user restart zqd
+.fi
+.RE
+.PP
+Its log, with a short report every hour:
+.B journalctl \-\-user \-u zqd
+.SH SEE ALSO
+.BR zc (1),
+https://github.com/ctrlcq/zerochart
