@@ -19,7 +19,6 @@
 #include "heat.h"
 #include "term.h"
 
-#define VERSION "0.0.3"
 #define MS 1000000LL
 #define FRAME (4 * MS)                          /* 250 a second: enough for a 240 Hz screen */
 
@@ -1749,7 +1748,7 @@ int main(int argc, char **argv) {
         case 'a': at = atof(optarg); break;
         case 'd': z.dt = (int64_t)(atof(optarg) * MS); break;
         case 'r': z.speed = atof(optarg); break;
-        case 'v': case 'V': puts("zc " VERSION); return 0;
+        case 'v': case 'V': puts("zc " ZEROCHART_VERSION); return 0;
         default: usage(stderr); return 2;
         }
     }

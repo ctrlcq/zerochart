@@ -16,7 +16,6 @@
 #include "binance.h"
 #include "serve.h"
 
-#define VERSION "0.0.2"
 #define DAY_NS 86400000000000LL
 #define SEC 1000000000LL
 
@@ -469,7 +468,7 @@ int main(int argc, char **argv) {
         case 's': spin = 1; break;
         case 'c': z.check_every = atoi(optarg); break;
         case 't': run_for = atoi(optarg); break;
-        case 'v': case 'V': puts("zqd " VERSION); return 0;
+        case 'v': case 'V': puts("zqd " ZEROCHART_VERSION); return 0;
         case 'h': usage(stdout); return 0;
         default: usage(stderr); return 2;
         }
