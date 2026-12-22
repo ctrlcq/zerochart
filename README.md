@@ -1,6 +1,6 @@
 <h1 align="center">zerochart</h1>
 
-<p align="center"><b>A live order book heatmap for the terminal, written in C.</b></p>
+<p align="center"><b>A ridiculously fast order book heatmap for the terminal, written in C.</b></p>
 
 <table align="center">
   <tr>
