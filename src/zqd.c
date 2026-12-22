@@ -23,7 +23,7 @@ static volatile sig_atomic_t stop;
 static int failed;              /* why it stopped: the exit code */
 static void on_signal(int s) {
     static const char msg[] = "\nzqd: stopping (again to quit right away)\n";
-    if (s != SIGALRM) write(2, msg, sizeof msg - 1);
+    if (s != SIGALRM && write(2, msg, sizeof msg - 1) < 0) { /* nowhere to say it */ }
     stop = 1;
 }
 
