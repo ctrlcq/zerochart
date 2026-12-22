@@ -42,7 +42,7 @@ static_assert(sizeof(struct zq_event) == 32);
 
 Feeds that only give price levels (Binance and most crypto) get one fake order per level, the same way Depth's `l2Events` does it:
 - A new level is an `A`, a size change is an `M`, and a level that's gone is a `C`.
-- The order id stays the same for a (side, price) until the next `R`.
+- The order id stays the same for a (side, price) until it's canceled (`C`) or the next `R`. If that price comes back, it's an `A` with a new id.
 - Trades are `T` with order id 0. (They don't change the book by themselves, the next level update does.)
 
 ## The wire
