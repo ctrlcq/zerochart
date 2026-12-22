@@ -441,7 +441,8 @@ static void test_reload(void) {
     const struct zq_event *b;
     uint64_t id;
     for (int i = 1; i <= LEVELS; i++) book_set(&m.book, ZQ_BID, 10000 - i, i, &id), book_set(&m.book, ZQ_ASK, 10000 + i, i, &id);
-    market_send(b, market_book(NULL, &b));
+    size_t n = market_book(NULL, &b);           /* first: it sets b */
+    market_send(b, n);
     size_t reset = 0;
     for (int i = 0; i < 3000; i++) {
         if (i == 2500) {                                        /* it was off for a while */
