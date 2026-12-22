@@ -62,7 +62,7 @@ class Binance:
                 side[s].append([f"{p / 100:.8f}", f"{q:.8f}"])
             now = int(time.time() * 1000) + self.shift
             depth = {"e": "depthUpdate", "E": now, "s": "BTCUSDT", "U": first, "u": self.u, "b": side[0], "a": side[1]}
-            trade = {"e": "trade", "E": now - 3, "s": "BTCUSDT", "t": self.u, "p": "45000.00000000", "q": "0.10000000", "T": now, "m": True}
+            trade = {"e": "trade", "E": now, "s": "BTCUSDT", "t": self.u, "p": "45000.00000000", "q": "0.10000000", "T": now - 3, "m": True}
             if self.skip:
                 self.skip -= 1
                 continue

@@ -199,9 +199,10 @@ static void test_binance(void) {
     CHECK(b.kind == MSG_TRADE && b.nev == 1);
     CHECK(zq_action(&b.ev[0]) == ZQ_T && zq_side(&b.ev[0]) == ZQ_ASK);  /* buyer was maker: a seller hit */
     CHECK(b.ev[0].price == 100.01 && b.ev[0].size == 0.5 && zq_id(&b.ev[0]) == 0);
+    CHECK(b.ev[0].ts == 1700000000499000000 && b.exch_ts == 1700000000500000000);     /* traded at T, sent at E */
 
     handle(&b, "{\"stream\":\"btcusdt@trade\",\"data\":{\"e\":\"trade\",\"E\":1700000000600,\"p\":\"100.02\","
-               "\"q\":\"1\",\"m\":false}}");
+               "\"q\":\"1\",\"T\":1700000000600,\"m\":false}}");
     CHECK(zq_side(&b.ev[0]) == ZQ_BID);
 
     handle(&b, "{\"result\":null,\"id\":1}");                          /* not market data */

@@ -217,12 +217,12 @@ static int depth(struct binance *b, const char *d, const char *end) {
 }
 
 static int trade(struct binance *b, const char *d, const char *end) {
-    uint64_t E;
+    uint64_t E, T;
     const char *p = find(d, end, "\"p\":\""), *q = find(d, end, "\"q\":\"");
-    if (num(d, end, "\"E\":", &E) || !p || !q) return 0;
-    int64_t ts = (int64_t)E * 1000000;
+    if (num(d, end, "\"E\":", &E) || num(d, end, "\"T\":", &T) || !p || !q) return 0;
+    int64_t ts = (int64_t)T * 1000000;          /* when it traded, like Binance's own candles. E is when it was sent */
     b->kind = MSG_TRADE;
-    b->exch_ts = ts;
+    b->exch_ts = (int64_t)E * 1000000;
     if (b->state != LIVE) { b->dropped++; return 0; }
     if (ts < b->last_ts) b->backwards++;
     else b->last_ts = ts;
