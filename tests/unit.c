@@ -53,6 +53,36 @@ static void test_decimal(void) {
     CHECK(parse_decimal("46384.93000000\"", &end) == 46384.93);
 }
 
+/* Random sizes, a third of them 0, at prices in a window that moves from 0 to `prices` (what it
+ * leaves behind goes), on a table that starts `cap` big (0: the usual). How many things are wrong. */
+static int churn(struct book *b, size_t cap, int prices, int wide, int steps) {
+    struct side_map *m = &b->side[ZQ_BID];
+    double *want_size = calloc((size_t)prices, sizeof *want_size);
+    long live = 0;
+    int bad = 0;
+    uint64_t id;
+    book_free(b);
+    book_clear(b);
+    if (cap) *m = (struct side_map){ calloc(cap, sizeof *m->t), cap, 0 };
+    if (!want_size || (cap && !m->t)) return 1;
+    for (int step = 0; step < steps; step++) {
+        int lo = (int)((int64_t)step * (prices - wide) / steps), i = lo + rand() % wide;
+        if (lo && want_size[lo - 1] != 0) i = lo - 1;
+        double size = i < lo || rand() % 3 == 0 ? 0 : (rand() % 100 + 1) * 0.5, was = want_size[i];
+        int want = was == size ? -1 : size == 0 ? ZQ_C : was == 0 ? ZQ_A : ZQ_M;
+        bad += book_set(b, ZQ_BID, i * 0.01, size, &id) != want;
+        live += (want == ZQ_A) - (want == ZQ_C);
+        want_size[i] = size;
+    }
+    for (int i = 0; i < prices; i++) {
+        const struct level *l = book_find(b, ZQ_BID, i * 0.01);
+        bad += want_size[i] != 0 ? !l || l->size != want_size[i] : l != NULL;
+    }
+    bad += m->used != (size_t)live;
+    free(want_size);
+    return bad;
+}
+
 static void test_book(void) {
     struct book b = { 0 };
     book_clear(&b);
@@ -62,11 +92,12 @@ static void test_book(void) {
     CHECK(book_set(&b, ZQ_BID, 100.5, 3, &id2) == ZQ_M && id2 == id);
     CHECK(book_set(&b, ZQ_BID, 100.5, 0, &id2) == ZQ_C && id2 == id);
     CHECK(book_set(&b, ZQ_BID, 100.5, 0, &id2) == -1);                   /* already gone */
-    CHECK(book_set(&b, ZQ_BID, 100.5, 1, &id2) == ZQ_A && id2 == id);    /* back, same id */
-    CHECK(book_set(&b, ZQ_ASK, 100.5, 1, &id2) == ZQ_A && id2 != id);    /* other side, own id */
+    CHECK(b.side[ZQ_BID].used == 0);                                    /* gone is gone */
+    CHECK(book_set(&b, ZQ_BID, 100.5, 1, &id2) == ZQ_A && id2 != id);    /* back, new id */
+    CHECK(book_set(&b, ZQ_ASK, 100.5, 1, &id) == ZQ_A && id != id2);     /* other side, own id */
     CHECK(book_set(&b, ZQ_ASK, 101, 0, &id2) == -1);                     /* removing what isn't there */
 
-    /* enough levels to make the table grow twice */
+    /* enough levels to make the table grow a few times */
     book_clear(&b);
     int bad = 0;
     for (int i = 0; i < 600000; i++) bad += book_set(&b, ZQ_BID, i * 0.01, i + 1, &id) != ZQ_A;
@@ -76,6 +107,15 @@ static void test_book(void) {
     }
     CHECK(!bad);
     CHECK(!book_find(&b, ZQ_ASK, 0.01));
+
+    /* A tiny table: levels pile up next to each other and wrap around its end, which is where
+     * taking one out can lose the others. */
+    srand(3);
+    CHECK(!churn(&b, 64, 200, 100, 200000));
+    /* A price that drifts all day: a million prices, a few thousand at a time. The table only
+     * holds what's there now, so it never grows. */
+    CHECK(!churn(&b, 0, 1000000, 4000, 2000000));
+    CHECK(b.side[ZQ_BID].cap == 1 << 17);
     book_free(&b);
 }
 

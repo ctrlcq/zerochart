@@ -54,9 +54,8 @@ static size_t play(const struct zq_event *e, size_t left, int64_t shift) {
         if (z.msg[i].ts > z.ts) z.ts = z.msg[i].ts;
         if (a == ZQ_R) book_clear(&z.book);
         if (a > ZQ_M) continue;
-        book_set(&z.book, zq_side(&e[i]), e[i].price, a == ZQ_C ? 0 : e[i].size, &id);
-        const struct level *l = book_find(&z.book, zq_side(&e[i]), e[i].price);
-        if (l) memcpy(z.msg[i].id, &l->id, 7);      /* our book's ids, not the recording's */
+        if (book_set(&z.book, zq_side(&e[i]), e[i].price, a == ZQ_C ? 0 : e[i].size, &id) >= 0)
+            memcpy(z.msg[i].id, &id, 7);            /* our book's ids, not the recording's */
     }
     serve_events(&z.srv, z.msg, n, now(CLOCK_REALTIME));
     past_add(&z.past, z.msg, n);

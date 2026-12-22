@@ -246,7 +246,7 @@ static void check_book(const struct binance *b, const struct rest_book *rb) {
         const struct side_map *m = &b->book.side[s];
         for (size_t i = 0; i < m->cap; i++) {
             const struct level *l = &m->t[i];
-            if (!l->id || l->size == 0 || (s == ZQ_BID ? l->price < edge : l->price > edge)) continue;
+            if (!l->id || (s == ZQ_BID ? l->price < edge : l->price > edge)) continue;
             if (!was_touched(b, s, l->price)) ours++;
         }
         if (ours > matched) extra += ours - matched;
@@ -257,7 +257,7 @@ static void check_book(const struct binance *b, const struct rest_book *rb) {
         const struct side_map *m = &b->book.side[s];
         for (size_t i = 0; i < m->cap; i++) {
             const struct level *l = &m->t[i];
-            if (!l->id || l->size == 0) continue;
+            if (!l->id) continue;
             if (s == ZQ_BID && l->price > bid) bid = l->price;
             if (s == ZQ_ASK && l->price < ask) ask = l->price;
         }

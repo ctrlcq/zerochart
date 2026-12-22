@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 struct level {
-    double price, size;     /* size 0: not in the book now, but the id is kept */
+    double price, size;     /* never 0: a level that goes is taken out, and comes back with a new id */
     uint64_t id;            /* 0: empty slot */
 };
 
