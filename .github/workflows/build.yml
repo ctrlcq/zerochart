@@ -9,7 +9,7 @@ jobs:
       matrix:
         cc: [gcc, clang]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: openssl
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
       - name: build
