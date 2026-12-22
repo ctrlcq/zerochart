@@ -2,7 +2,14 @@
 
 <p align="center"><b>A live order book heatmap for the terminal, written in C.</b></p>
 
-<!-- numbers go here, measured last (zc's own frame time, without the terminal's) -->
+<table align="center">
+  <tr>
+    <td align="center"><b>57 ms</b><br><sub>to open, with an hour of history</sub></td>
+    <td align="center"><b>68 µs</b><br><sub>key to screen (scroll)</sub></td>
+    <td align="center"><b>0.9%</b><br><sub>of a core, following live</sub></td>
+    <td align="center"><b>4 µs</b><br><sub>Binance message to every client</sub></td>
+  </tr>
+</table>
 
 <!-- demo gif goes here -->
 
@@ -99,14 +106,26 @@ Recordings are one file per UTC day, `BTCUSDT-2026-12-22.zq`, and `.2`, `.3`... 
 
 ## Performance
 
-<!-- measured last -->
+zc is measured with [`bench/zcbench.c`](bench/zcbench.c). It runs zc in a pseudo-terminal that answers like kitty but throws the pictures away, so only zc's own work counts, not kitty's. 192x54 cells (1920x1080 px), a recording of BTCUSDT served live by `tests/zqplay`. Key to screen is from the key being written to the end of the first frame it causes. Ryzen 5 7500F, Linux 7.3.
+
+| | key to screen (p50) | p99 | CPU per key |
+|---|---:|---:|---:|
+| scroll | 68 µs | 0.63 ms | 1.5 ms |
+| pan | 0.84 ms | 1.6 ms | 15 ms |
+| zoom | 14 ms | 19 ms | 75 ms |
+| contrast | 8.5 ms | 9.4 ms | 8 ms |
+
+- opens in 57 ms with an hour of history (877k events) from zqd, and uses 0.9% of a core following live.
+- zqd measures itself: a message from Binance is sent to every client 4.1 µs later (p50, 40 µs p99), over an hour live.
+
+run it yourself with `make bench` (it uses your biggest recording, or `make bench ZQ=file.zq`).
 
 ### How it's so fast
 
 1. the heatmap is just a ring of cols, so time moving on only draws the newest one. Every column starts as a copy of the one before it and only the bands whose levels changed get added up again.
 2. kitty keeps the heatmap as strips 64 columns wide. a frame only sends the columns that changed and moves the strips, and scrolling up or down simply moves them.
 3. Pixels go through shared memory and not base 64 over the tty.
-4. Zooming just glides the chart. kitty already stretches the picture it has, so those frames cost basically nothing, then the real one replaces it.
+4. Zooming redraws from the nearest saved books on 6 threads, then glides there. kitty stretches the picture it already has, so the glide's frames cost basically nothing.
 5. going back in time replays from the nearest saved book, and on 6 threads that each take a stretch between 2 saves.
 6. zqd is just 1 thread on epoll. A message sent from Binance turns into events that go straight to every client's socket (a queue only if one falls behind) - into the history and the file (which is flushed every second). Prices aren't parsed with `strtod` (which is too slow), it uses a custom, fast parser instead.
 7. The history clients request is stored in chunks that each start with a full book, so a client can start at any of them and old ones just drop off. They grow with `mremap` which moves pages instead of copying bytes (which is too slow).
