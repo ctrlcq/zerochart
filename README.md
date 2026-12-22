@@ -11,7 +11,9 @@
   </tr>
 </table>
 
-<!-- demo gif goes here -->
+<p align="center">
+  <img src="assets/demo.gif" alt="zc in kitty, live on BTCUSDT: zooming out, panning back a few minutes, contrast up and down, then back to now" width="720">
+</p>
 
 ## What it is
 
