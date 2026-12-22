@@ -64,7 +64,7 @@ TCP for C clients and WebSocket (binary messages) for the browser. Same bytes on
 **Frame types:**
 - `1 EVENTS`: `count` events follow.
 - `2 SYMBOL`: `count` bytes of JSON follow, a Depth `SymbolInfo` (symbol, exchange, `priceFormat`, `dataLevel` and so on). Sent once per subscription, before any events, and it's what gives the symbol its id.
-- `3 HEARTBEAT`: no payload. Sent once a second when there's nothing else, to tell apart a dead connection from a quiet market.
+- `3 HEARTBEAT`: no payload. Sent once a second when there's nothing else, to tell apart a dead connection from a quiet market. Its `ts_recv` is when the relay last heard anything from the exchange, so if that's more than a few seconds before `ts_send`, the relay is fine but the exchange is gone.
 - `4 ERROR`: `count` bytes of UTF-8 text.
 - `5 HISTORY`: `count` events follow, same as `EVENTS`, but from the past. Only sent if you ask for it (see below).
 
