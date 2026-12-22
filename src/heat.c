@@ -687,11 +687,29 @@ void heat_cut(struct heat *h, size_t n) {
  * isn't known, so those columns stay empty. */
 #define HOLE 1000000000LL
 
+/* Columns a..b-1: before there was any data. */
+static void draw_nothing(struct heat *h, int64_t a, int64_t b) {
+    for (int64_t k = a < 0 ? 0 : a; k < b; k++) {
+        int64_t s = k % h->w;
+        h->slot_k[s] = INT64_MIN;
+        h->best_px[0][s] = h->best_px[1][s] = NAN;
+        memset(h->cell + s * h->hb, 0, (size_t)h->nb * sizeof *h->cell);
+        for (int r = 0; r < h->hb; r++) memset(h->pix + ((size_t)r * h->w + s) * 3, 0, 3);
+        mark(h, k, k);
+    }
+}
+
 /* Apply events up to column `end` and make that the newest one, drawing from..end. 1 if anything
  * changed. */
 static int apply(struct heat *h, const struct tape *t, size_t n, int64_t end, int64_t from) {
     size_t start = h->cursor;
-    int64_t k0 = h->k;
+    int64_t k0 = h->k, at = h->clock / h->dt;
+    if (h->clock > 0 && at > h->k) {            /* the book is from later: the tape lost its start, so
+                                                 * nothing is known before it */
+        draw_nothing(h, h->k + 1 > from ? h->k + 1 : from, at > end ? end + 1 : at);
+        h->k = at > end ? end : at;
+        if (at > end) return 1;
+    }
     for (; h->cursor < n; h->cursor++) {
         if (h->cursor % CHECKPOINT == 0 && !h->helping) checkpoint(h);
         const struct zq_event *e = &t->ev[h->cursor];
@@ -735,18 +753,6 @@ static size_t checkpoint_at(const struct heat *h, int64_t k) {
     return !lo && h->ncp && !h->cp[0].cursor ? 1 : lo;  /* the tape lost its start: this is it now */
 }
 
-/* Columns a..b-1: before there was any data. */
-static void draw_nothing(struct heat *h, int64_t a, int64_t b) {
-    for (int64_t k = a < 0 ? 0 : a; k < b; k++) {
-        int64_t s = k % h->w;
-        h->slot_k[s] = INT64_MIN;
-        h->best_px[0][s] = h->best_px[1][s] = NAN;
-        memset(h->cell + s * h->hb, 0, (size_t)h->nb * sizeof *h->cell);
-        for (int r = 0; r < h->hb; r++) memset(h->pix + ((size_t)r * h->w + s) * 3, 0, 3);
-        mark(h, k, k);
-    }
-}
-
 /* Draw columns a..b from the checkpoint before them. The book ends up at b. */
 static void draw_columns(struct heat *h, const struct tape *t, size_t n, int64_t a, int64_t b) {
     size_t i = checkpoint_at(h, a);
@@ -759,7 +765,11 @@ static void draw_columns(struct heat *h, const struct tape *t, size_t n, int64_t
         h->clock = 0;
     }
     h->k = h->clock > 0 ? h->clock / h->dt : h->cursor < n ? t->ev[h->cursor].ts / h->dt : b;
-    if (h->k > b) h->k = b;
+    if (h->k > b) {                             /* all before the tape starts: apply fills in the rest */
+        draw_nothing(h, a, b + 1);
+        h->k = b;
+        return;
+    }
     draw_nothing(h, a, h->k);
     if (!apply(h, t, n, b, a)) raster(h, h->k);
 }

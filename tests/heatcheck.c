@@ -127,7 +127,7 @@ int main(int argc, char **argv) {
         struct span what[2];
         struct marks mk = { 0 };
         uint8_t *tile = calloc((size_t)128 * a.h, 4);
-        size_t off = 0, sums = 0, lates = 0;
+        size_t off = 0, sums = 0, lates = 0, ghosts = 0;
         heat_rebuild(&a, &own, own.n, prev);
         heat_compose(&a, what);
         b.ref = a.ref;
@@ -141,6 +141,20 @@ int main(int argc, char **argv) {
                 if (first < hi) lo = first;
                 if (prev < lo) prev = lo;
                 heat_rebuild(&a, &own, own.n, prev);
+                /* Panned left past where the tape starts now, a step at a time, and back: nothing
+                 * is known there, so it stays empty. */
+                int64_t start = a.cp[0].clock / dt, e = prev;
+                for (int dir = -1; dir <= 1; dir += 2)
+                    while (dir < 0 ? e > start - a.w / 2 : e < prev) {
+                        e += dir * (1 + rand() % 40);
+                        if (dir > 0 && e > prev) e = prev;
+                        heat_goto(&a, &own, own.n, e);
+                        for (int64_t k = a.k - a.w + 1; k < start && k <= a.k; k++) {
+                            int64_t s = k % a.w;
+                            for (int q = 0; q < a.nb; q++) ghosts += a.cell[s * a.hb + q] != 0;
+                            ghosts += !isnan(a.best_px[0][s]) || !isnan(a.best_px[1][s]);
+                        }
+                    }
             }
             if (i == jumps * 3 / 4) {
                 size_t n = own.n - own.n / 3;
@@ -247,10 +261,11 @@ int main(int argc, char **argv) {
             prev = end;
         }
         long each = seen ? (long)(sent / seen) : 0;     /* a step of up to 40 columns has to stay cheap */
-        if (each > 150 || off || sums) bad++;
+        if (each > 150 || off || sums || ghosts) bad++;
         printf("dt %4lld ms, bands of %4lld ticks, %d px: %d jumps, %zu late, %zu checkpoints, %zu events trimmed, "
-               "%ld of %d columns sent a step, %zu sums off, %zu marks off, %d wrong\n", (long long)(dt / 1000000),
-               (long long)a.band, a.px, jumps, lates, a.ncp, lost, each, a.w, sums, off, bad);
+               "%ld of %d columns sent a step, %zu sums off, %zu marks off, %zu before the start, %d wrong\n",
+               (long long)(dt / 1000000), (long long)a.band, a.px, jumps, lates, a.ncp, lost, each, a.w, sums, off,
+               ghosts, bad);
         marks_free(&mk);
         free(tile);
         heat_free(&a);
