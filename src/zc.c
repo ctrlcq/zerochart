@@ -211,7 +211,7 @@ static struct {
     double tick;
     int64_t dt;                 /* -d */
     int precision;
-    char name[64], note[128], bar[1024], stats[512];
+    char name[64], base[16], note[128], bar[1536], stats[1024];
     int dom, dom_cols;          /* the ladder: wanted, and how wide it is */
     int contrast;               /* steps from the usual */
     int64_t sec;                /* the clock */
@@ -250,6 +250,8 @@ static void set_symbol(const char *json, size_t n) {
     const char *s = memmem(json, n, "\"symbol\":\"", 10), *x = memmem(json, n, "\"exchange\":\"", 12);
     int sl = s ? (int)strcspn(s + 10, "\"") : 0, xl = x ? (int)strcspn(x + 12, "\"") : 0;
     snprintf(z.name, sizeof z.name, "%.*s%s%.*s", xl, x ? x + 12 : "", xl ? ":" : "", sl, s ? s + 10 : "?");
+    const char *d = memmem(json, n, "\"description\":\"", 15);      /* "BTC/USDT": sizes are in BTC */
+    if (d) snprintf(z.base, sizeof z.base, "%.*s", (int)strcspn(d + 15, "/\""), d + 15);
     heat_init(&z.h, isnan(z.tick) ? 0.01 : z.tick);
     if (z.dt > 0) z.h.dt = z.dt;
     z.ready = 1;
@@ -1359,17 +1361,25 @@ static void status(struct term *t) {
         }
         if (z.fit) strcat(where, ", fit");
         if (z.contrast) snprintf(where + strlen(where), sizeof where - strlen(where), ", contrast %+d", z.contrast);
+        /* the colours, and how much a band holds at the busy end */
+        char key[512] = SEP;
+        for (int i = 0; i < 16; i++) {          /* a heavy line: the terminal draws it, no gaps */
+            uint8_t c3[3];
+            heat_palette(i / 15.f, c3);
+            snprintf(key + strlen(key), sizeof key - strlen(key), "\033[38;2;%d;%d;%dm\u2501", c3[0], c3[1], c3[2]);
+        }
+        snprintf(key + strlen(key), sizeof key - strlen(key), "\033[38;2;140;148;160m %.3g%s%s", z.h.ref, *z.base ? " " : "", z.base);
         if (!z.h.top)
             snprintf(z.stats, sizeof z.stats, "waiting for the book");
         else if (z.replay)
-            snprintf(z.stats, sizeof z.stats, "replay %gx%s%s%s%s a column%sframe %s%s, worst %s", z.speed,
-                     z.paused ? (z.upto == z.tape.n ? ", end" : ", paused") : "", where, sep, col, sep, fmt_ns(frame, c), fps,
+            snprintf(z.stats, sizeof z.stats, "replay %gx%s%s%s%s%s a column%sframe %s%s, worst %s", z.speed,
+                     z.paused ? (z.upto == z.tape.n ? ", end" : ", paused") : "", where, key, sep, col, sep, fmt_ns(frame, c), fps,
                      fmt_ns(win_max(&z.frame_w), d));
         else {
             char lag[160] = "";               /* only once something came in live */
             if (z.exch_w.n) snprintf(lag, sizeof lag, "%sexchange to screen %s%srelay to screen %s", sep,
                                      fmt_ns(win_p50(&z.exch_w), a), sep, fmt_ns(win_p50(&z.screen_w), b));
-            snprintf(z.stats, sizeof z.stats, "%s%s%s%s%s a column%sframe %s%s, worst %s", feed, where, lag, sep, col, sep,
+            snprintf(z.stats, sizeof z.stats, "%s%s%s%s%s%s a column%sframe %s%s, worst %s", feed, where, key, lag, sep, col, sep,
                      fmt_ns(frame, c), fps, fmt_ns(win_max(&z.frame_w), d));
         }
         z.stats_at = n0;

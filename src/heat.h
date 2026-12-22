@@ -139,6 +139,8 @@ int heat_set_ref(struct heat *h, float ref);
 float heat_sample_ref(const struct heat *h);
 /* Steps from the usual contrast: up, and only a lot of liquidity stands out. Down, thin levels do too. */
 void heat_contrast(struct heat *h, int steps);
+/* The colours, quiet (0) to busy (1). Liquidity of ref and more is the 1 end. */
+void heat_palette(float x, uint8_t rgb[3]);
 /* Bring comp up to date. 0: nothing changed, 1: the columns in `what` did, 2: all of it did. */
 int heat_compose(struct heat *h, struct span what[2]);
 

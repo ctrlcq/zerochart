@@ -153,23 +153,26 @@ static int64_t ladder_set(struct ladder *l, int side, double price, float size) 
     return i;
 }
 
-/* ---- colour: black, deep blue, blue, cyan, yellow, white, quiet to busy */
+/* ---- colour: black, deep blue, blue, cyan, yellow, orange, red, quiet to busy. Depth's, from black */
 
 /* By liquidity over the reference, 0 to 1 in 4096 steps. The contrast is in the table: a power of
  * 1/2, the square root, lifts thin levels out of the black. A higher one leaves them there. */
 #define SHADES 4096
 static uint8_t lut[SHADES][3];
 
+void heat_palette(float x, uint8_t rgb[3]) {
+    static const float stop[][4] = { { 0, 0, 0, 0 },          { .2f, 10, 30, 120 },   { .45f, 20, 110, 230 },
+                                     { .65f, 30, 200, 220 },  { .82f, 240, 225, 60 }, { .94f, 245, 140, 30 },
+                                     { 1, 230, 40, 40 } };
+    x = x > 0 ? x < 1 ? x : 1 : 0;
+    int s = 0;
+    while (x > stop[s + 1][0]) s++;
+    float f = (x - stop[s][0]) / (stop[s + 1][0] - stop[s][0]);
+    for (int c = 0; c < 3; c++) rgb[c] = (uint8_t)(stop[s][c + 1] + f * (stop[s + 1][c + 1] - stop[s][c + 1]));
+}
+
 static void make_lut(float power) {
-    static const float stop[][4] = { { 0, 0, 0, 0 },        { .15f, 8, 16, 60 },    { .35f, 10, 70, 150 },
-                                     { .55f, 0, 170, 190 }, { .78f, 235, 210, 60 }, { 1, 255, 255, 240 } };
-    for (int i = 0; i < SHADES; i++) {
-        float x = (int)(powf(i / (float)(SHADES - 1), power) * 255) / 255.f;
-        int s = 0;
-        while (x > stop[s + 1][0]) s++;
-        float f = (x - stop[s][0]) / (stop[s + 1][0] - stop[s][0]);
-        for (int c = 0; c < 3; c++) lut[i][c] = (uint8_t)(stop[s][c + 1] + f * (stop[s + 1][c + 1] - stop[s][c + 1]));
-    }
+    for (int i = 0; i < SHADES; i++) heat_palette((int)(powf(i / (float)(SHADES - 1), power) * 255) / 255.f, lut[i]);
 }
 
 /* scale = (SHADES - 1) / ref. Locals all round below: writes through a byte pointer could
