@@ -711,9 +711,11 @@ static void glide_picture(double to) {
     if (h->view + h->h + more > h->hb) more = h->hb - h->h - h->view;
     if (more < 0) h->view += more;
     h->h += abs(more);
-    paint(glide.px, w, h, h->pix);
+    uint8_t *px = term_image_mem(&z.t, w, h->h);        /* drawn where kitty reads it, if it can */
+    if (!px) px = glide.px;
+    paint(px, w, h, h->pix);
     for (int y = 0; y < h->h; y++) {
-        uint8_t *p = glide.px + ((size_t)y * w + h->w) * 3;
+        uint8_t *p = px + ((size_t)y * w + h->w) * 3;
         for (int x = 0; x < pad; x++) memcpy(p + x * 3, p - 3, 3);
     }
     glide.last = (glide.last + 1) % PICS;
@@ -724,7 +726,8 @@ static void glide_picture(double to) {
     p->cam.top = h->top - h->view * h->dp;
     p->wide = w, p->tall = h->h;
     p->on = 1;
-    term_image(&z.t, IMG_PIC + glide.last, glide.px, (size_t)w * 3, w, h->h, 0, 0, 0);
+    if (px != glide.px) term_image_send(&z.t, IMG_PIC + glide.last);
+    else term_image(&z.t, IMG_PIC + glide.last, px, (size_t)w * 3, w, h->h, 0, 0, 0);
 }
 
 /* The part of a picture the camera sees, in its pixels. */

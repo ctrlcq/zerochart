@@ -17,6 +17,7 @@ struct term {
     uint8_t *pack;              /* a rectangle's rows, back to back */
     size_t pack_cap;
     unsigned shm_n;
+    struct { uint8_t *m; size_t n; int w, h; char name[64]; } mem;     /* term_image_mem's, till it's sent */
 };
 
 int term_open(struct term *t);
@@ -33,6 +34,10 @@ void term_present_cells(struct term *t);
  * term_image sends a w x h rectangle (rows `stride` bytes apart) as image `id`, or with
  * edit, writes it into image `id` at x,y. */
 void term_image(struct term *t, unsigned id, const uint8_t *rgb, size_t stride, int w, int h, int edit, int x, int y);
+/* A big picture can be drawn right where the terminal reads it, so it's copied once: w x h RGB,
+ * then term_image_send(id). NULL: no shared memory, draw it elsewhere and use term_image. */
+uint8_t *term_image_mem(struct term *t, int w, int h);
+void term_image_send(struct term *t, unsigned id);
 /* One that can be see-through. */
 void term_image_rgba(struct term *t, unsigned id, const uint8_t *rgba, int w, int h);
 /* Show the part sx,sy,sw,sh of image id at cell col,row (from 1) plus X,Y pixels. */

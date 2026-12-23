@@ -181,25 +181,55 @@ void term_present_cells(struct term *t) {
 }
 
 /* All but tiny ones go through shared memory: the terminal reads it and deletes it. Writing pixels
- * as text is what takes long, from a few KB on. */
-static int send_shm(struct term *t, const char *head, const uint8_t *px, size_t stride, size_t row, int h) {
-    size_t n = row * h;
-    char name[64], b64[128];
-    snprintf(name, sizeof name, "/zc-%d-%u", (int)getpid(), ++t->shm_n);
+ * as text is what takes long, from a few KB on. In 2 MB pages: a zoom's picture is 6 MB, and
+ * getting that 4 KB at a time took 3 ms. */
+static uint8_t *shm_new(struct term *t, size_t n, char name[64]) {
+    snprintf(name, 64, "/zc-%d-%u", (int)getpid(), ++t->shm_n);
     int fd = shm_open(name, O_CREAT | O_RDWR | O_EXCL, 0600);
-    if (fd < 0) return -1;
+    if (fd < 0) return NULL;
     uint8_t *m = MAP_FAILED;
     if (!ftruncate(fd, (off_t)n)) m = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
-    if (m == MAP_FAILED) {
-        shm_unlink(name);
-        return -1;
+    if (m != MAP_FAILED) {
+        madvise(m, n, MADV_HUGEPAGE);
+        return m;
     }
-    for (int y = 0; y < h; y++) memcpy(m + y * row, px + y * stride, row);
+    shm_unlink(name);
+    return NULL;
+}
+
+static void shm_send(struct term *t, const char *head, uint8_t *m, size_t n, const char *name) {
+    char b64[128];
     munmap(m, n);
     b64[base64((const uint8_t *)name, strlen(name), b64)] = 0;
     term_printf(t, "\033_G%s,t=s,S=%zu;%s\033\\", head, n, b64);
+}
+
+static int send_shm(struct term *t, const char *head, const uint8_t *px, size_t stride, size_t row, int h) {
+    size_t n = row * h;
+    char name[64];
+    uint8_t *m = shm_new(t, n, name);
+    if (!m) return -1;
+    for (int y = 0; y < h; y++) memcpy(m + y * row, px + y * stride, row);
+    shm_send(t, head, m, n, name);
     return 0;
+}
+
+uint8_t *term_image_mem(struct term *t, int w, int h) {
+    if (t->gfx != GFX_SHM || w <= 0 || h <= 0) return NULL;
+    t->mem.n = (size_t)w * h * 3;
+    t->mem.w = w, t->mem.h = h;
+    t->mem.m = shm_new(t, t->mem.n, t->mem.name);
+    if (!t->mem.m) t->gfx = GFX_DIRECT;        /* stopped working: like send's */
+    return t->mem.m;
+}
+
+void term_image_send(struct term *t, unsigned id) {
+    if (!t->mem.m) return;
+    char head[128];
+    snprintf(head, sizeof head, "a=t,i=%u,s=%d,v=%d,f=24,q=2", id, t->mem.w, t->mem.h);
+    shm_send(t, head, t->mem.m, t->mem.n, t->mem.name);
+    t->mem.m = NULL;
 }
 
 static void send(struct term *t, const char *head, const uint8_t *px, size_t stride, size_t row, int h) {
