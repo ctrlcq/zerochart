@@ -114,7 +114,7 @@ zc is measured with [`bench/zcbench.c`](bench/zcbench.c). It runs zc in a pseudo
 |---|---:|---:|---:|
 | scroll | 68 µs | 0.63 ms | 1.5 ms |
 | pan | 0.84 ms | 1.6 ms | 15 ms |
-| zoom | 14 ms | 19 ms | 75 ms |
+| zoom | 8.5 ms | 12 ms | 75 ms |
 | contrast | 8.5 ms | 9.4 ms | 8 ms |
 
 - opens in 57 ms with an hour of history (877k events) from zqd, and uses 0.9% of a core following live.
