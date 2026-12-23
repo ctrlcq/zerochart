@@ -39,7 +39,7 @@ static inline uint64_t zq_id(const struct zq_event *e) {
 /* The wire: every frame is this header, then its payload. */
 enum { ZQ_EVENTS = 1, ZQ_SYMBOL, ZQ_HEARTBEAT, ZQ_ERROR, ZQ_HISTORY };
 #define ZQ_VERSION 1            /* the format's, not the release's */
-#define ZEROCHART_VERSION "0.1.0" /* zqd and zc, released together */
+#define ZEROCHART_VERSION "0.1.1" /* zqd and zc, released together */
 #define ZQ_PORT "2617"          /* z is the 26th letter, q the 17th */
 
 struct zq_frame {
