@@ -7,7 +7,7 @@
     <td align="center"><b>57 ms</b><br><sub>to open, with an hour of history</sub></td>
     <td align="center"><b>68 µs</b><br><sub>key to screen (scroll)</sub></td>
     <td align="center"><b>0.9%</b><br><sub>of a core, following live</sub></td>
-    <td align="center"><b>4 µs</b><br><sub>Binance message to every client</sub></td>
+    <td align="center"><b>&lt;5 µs</b><br><sub>Binance message to every client</sub></td>
   </tr>
 </table>
 
@@ -118,7 +118,7 @@ zc is measured with [`bench/zcbench.c`](bench/zcbench.c). It runs zc in a pseudo
 | contrast | 8.5 ms | 9.4 ms | 8 ms |
 
 - opens in 57 ms with an hour of history (877k events) from zqd, and uses 0.9% of a core following live.
-- zqd measures itself: a message from Binance is sent to every client 4.1 µs later (p50, 40 µs p99), over an hour live.
+- zqd measures itself: a message from Binance is sent to every client 4.1–4.7 µs later (p50, under 40 µs p99), over an hour live, on different days.
 
 run it yourself with `make bench` (it uses your biggest recording, or `make bench ZQ=file.zq`).
 
